@@ -286,6 +286,7 @@ def main() -> None:
             capture(page, base, f"/app/ai/runs/{runs['observe']}", "12-observe-run-1280.png", out, 1280, manifest)
             capture(page, base, f"/app/ai/runs/{runs['judge']}", "13-judge-run-1280.png", out, 1280, manifest)
             capture(page, base, "/app/memories", "14-memories-list-1280.png", out, 1280, manifest)
+            capture(page, base, f"/app/ai/runs/{runs['observe_clean']}", "20-observe-clean-1280.png", out, 1280, manifest)
             capture(page, base, "/app", "15-workbench-390.png", out, 390, manifest)
             capture(page, base, "/app/memories/new", "16-new-memory-390.png", out, 390, manifest)
 

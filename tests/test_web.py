@@ -71,7 +71,7 @@ class MemoryGroveWebTest(unittest.TestCase):
         self.assertIn("记忆不是库存", body)
         status, _, body = self.request("GET", "/api/health")
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body)["version"], "0.2.1")
+        self.assertEqual(json.loads(body)["version"], "0.2.2")
 
     def test_create_list_and_detail(self):
         rid = self.create("客户B", "喜欢电话", "12 月访谈")
@@ -117,7 +117,7 @@ class MemoryGroveWebTest(unittest.TestCase):
         status, _, body = self.request("GET", f"/app/memories/{rid}/export")
         self.assertEqual(status, 200)
         data = json.loads(body)
-        self.assertEqual(data["version"], "0.2.1")
+        self.assertEqual(data["version"], "0.2.2")
         self.assertEqual(data["record"]["id"], rid)
         self.assertFalse(data["boundary"]["real_model_sent"])
         self.assertIn("context", data)

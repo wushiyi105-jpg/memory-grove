@@ -178,7 +178,7 @@ def preview(
     if not item or item.get("kind") != domain.KIND:
         raise ValueError("记忆不存在")
     payload = payload or {}
-    records = store.list(domain.KIND, limit=500)
+    records = store.context_records()
     ctx = store.config_context()
     if ctx["settings"]["mode"] == "local":
         if capability == "observe":
@@ -274,7 +274,7 @@ def confirm(
             )
             return {"kind": "run", "run": run}
         store.assert_claim_current(claimed)
-        records = store.list(domain.KIND, limit=500)
+        records = store.context_records()
         tool = output["action"]
         tool_result = domain.run_tool(records, tool, output.get("args") or {}, subject=str(item["result"].get("subject", "")))
         history = claimed["tool_history"] + [

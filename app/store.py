@@ -124,7 +124,23 @@ class Store:
     def _records_in_conn(self, conn: sqlite3.Connection) -> list[dict[str, Any]]:
         from . import domain
 
-        rows = conn.execute("SELECT * FROM records WHERE kind = ?", (domain.KIND,)).fetchall()
+        rows = conn.execute("SELECT * FROM records WHERE kind = ? ORDER BY id", (domain.KIND,)).fetchall()
+        return [_public(row) for row in rows]
+
+    def context_records(self) -> list[dict[str, Any]]:
+        """Return the complete memory set used by preview, tools, and confirmation.
+
+        UI lists intentionally keep their pagination cap, but AI context must never
+        silently drop records beyond that cap: a truncated preview digest would
+        make every later claim stale once the database exceeds 500 memories.
+        """
+        from . import domain
+
+        with self._db() as conn:
+            rows = conn.execute(
+                "SELECT * FROM records WHERE kind = ? ORDER BY id",
+                (domain.KIND,),
+            ).fetchall()
         return [_public(row) for row in rows]
 
     def create_memory(
@@ -322,9 +338,7 @@ class Store:
         return [_public(row) for row in rows]
 
     def dashboard(self) -> dict[str, int]:
-        from . import domain
-
-        items = self.list(domain.KIND, limit=500)
+        items = self.context_records()
         return {
             "total": len(items),
             "active": sum(1 for item in items if item["result"].get("status") == "active"),
@@ -471,7 +485,7 @@ class Store:
     def context_digest(self) -> str:
         from . import domain
 
-        return domain.context_digest(self.list(domain.KIND, limit=500))
+        return domain.context_digest(self.context_records())
 
     def assert_claim_current(self, claimed: dict[str, Any]) -> None:
         conn = self._conn()

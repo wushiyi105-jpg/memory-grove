@@ -355,6 +355,8 @@ def main() -> None:
                 "clean": {"tools": clean_steps, "run_id": runs["observe_clean"]},
             },
             "files": manifest,
+            "context_scope": "all_memory_records",
+            "ui_list_limit": 500,
             "synthetic_model_sent": True,
             "synthetic_model_calls": SyntheticModel.calls,
             "synthetic_observe_branch": "conflicts",

@@ -8,7 +8,7 @@ from typing import Any
 
 TITLE = "Memory Grove"
 TAGLINE = "给长期记忆加来源、有效期和冲突修订，避免旧事实悄悄覆盖新事实。"
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 KIND = "memory_fact"
 
 STATUS_LABEL = {

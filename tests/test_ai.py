@@ -42,6 +42,28 @@ class BranchingGateway:
         return ModelResult(content=json.dumps(content), input_tokens=10, output_tokens=5, latency_ms=7)
 
 
+class MutatingGateway(BranchingGateway):
+    """Change the memory set after the model request but before tool execution."""
+
+    def __init__(self, store, form):
+        super().__init__()
+        self.store = store
+        self.form = form
+
+    def complete(self, *, base_url, api_key, model, messages, max_tokens, timeout):
+        result = super().complete(
+            base_url=base_url,
+            api_key=api_key,
+            model=model,
+            messages=messages,
+            max_tokens=max_tokens,
+            timeout=timeout,
+        )
+        if len(self.calls) == 1:
+            self.store.create_memory(self.form)
+        return result
+
+
 
 class MemoryGroveAITest(unittest.TestCase):
     def setUp(self):
@@ -65,6 +87,11 @@ class MemoryGroveAITest(unittest.TestCase):
             },
             api_key="sk-test-secret",
         )
+
+    def seed_filler(self, count, prefix):
+        for index in range(count):
+            payload = {"subject": f"{prefix}{index}", "fact": f"事实{index}", "source": "填充来源"}
+            self.store.save(domain.KIND, payload, domain.create(payload))
 
     def test_local_judge_creates_run_without_pending(self):
         outcome = ai.preview(self.store, self.item, "judge")
@@ -164,6 +191,51 @@ class MemoryGroveAITest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "作废"):
             ai.confirm(self.store, pending["id"], self.item, gateway=BranchingGateway())
         self.assertEqual(self.store.get_pending(pending["id"])["status"], "stale")
+
+    def test_context_preview_observation_and_claim_share_full_501_record_scope(self):
+        self.configure_byok()
+        self.seed_filler(499, "边界填充")
+        old = self.store.create_memory({"subject": "边界客户", "fact": "旧事实", "source": "旧来源"})
+        target = self.store.create_memory({"subject": "边界客户", "fact": "新事实", "source": "新来源"})
+        self.assertEqual(len(self.store.context_records()), 501)
+        self.assertEqual(len(self.store.list(domain.KIND, limit=500)), 500)
+        self.assertEqual(target["result"]["conflict_ids"], [old["id"]])
+
+        pending = ai.preview(self.store, target, "observe")["pending"]
+        preview_prompt = json.loads(pending["messages"][1]["content"])
+        self.assertEqual(preview_prompt["context"]["memory"]["total"], 501)
+        self.assertEqual(pending["context_digest"], self.store.context_digest())
+
+        outcome = ai.confirm(self.store, pending["id"], target, gateway=BranchingGateway())
+        self.assertEqual(outcome["kind"], "pending")
+        next_prompt = json.loads(outcome["pending"]["messages"][1]["content"])
+        self.assertEqual(next_prompt["context"]["memory"]["total"], 501)
+        self.assertEqual(next_prompt["history"][-1]["tool"], "list_conflicts")
+        self.assertEqual(next_prompt["history"][-1]["result"]["count"], 2)
+
+        ui_ids = {item["id"] for item in self.store.list(domain.KIND, limit=500)}
+        overflow = next(item for item in self.store.context_records() if item["id"] not in ui_ids)
+        self.store.update_result(
+            overflow["id"],
+            {**overflow["result"], "memo": "摘要范围外变更"},
+            expected_version=int(overflow["version"]),
+        )
+        with self.assertRaisesRegex(ValueError, "作废"):
+            ai.confirm(self.store, outcome["pending"]["id"], target, gateway=BranchingGateway())
+        self.assertEqual(self.store.get_pending(outcome["pending"]["id"])["status"], "stale")
+
+    def test_memory_change_during_model_call_blocks_tool_execution(self):
+        self.configure_byok()
+        pending = ai.preview(self.store, self.item, "observe")["pending"]
+        gateway = MutatingGateway(
+            self.store,
+            {"subject": "并发客户", "fact": "并发事实", "source": "并发来源"},
+        )
+        with self.assertRaisesRegex(ValueError, "记忆集.*变化"):
+            ai.confirm(self.store, pending["id"], self.item, gateway=gateway)
+        self.assertEqual(self.store.get_pending(pending["id"])["status"], "failed")
+        self.assertEqual(self.store.run_counts()["total"], 0)
+        self.assertEqual(len(gateway.calls), 1)
 
     def test_completed_pending_recover_does_not_call_model_again(self):
         self.configure_byok()

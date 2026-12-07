@@ -40,6 +40,9 @@ class SqliteMemoryStore:
     def list(self, kind: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
         return self._store.list(kind, limit)
 
+    def context_records(self) -> list[dict[str, Any]]:
+        return self._store.context_records()
+
     def update_result(self, rid: str, result: dict[str, Any], *, expected_version: int) -> dict[str, Any]:
         return self._store.update_result(rid, result, expected_version=expected_version)
 

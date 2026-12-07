@@ -25,7 +25,7 @@ def _html(body: str, code: int = 200) -> tuple[int, str, str]:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "MemoryGrove/0.2.1"
+    server_version = "MemoryGrove/0.2.2"
 
     def _send(self, code: int, content_type: str, body: str, headers: dict[str, str] | None = None) -> None:
         data = body.encode("utf-8")
@@ -117,7 +117,7 @@ class Handler(BaseHTTPRequestHandler):
                 "version": domain.VERSION,
                 "exported_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "record": item,
-                "context": domain.memory_context(store.list(domain.KIND, limit=500)),
+                "context": domain.memory_context(store.context_records()),
                 "runs": store.list_runs(item["id"]),
                 "boundary": {
                     "identity_authenticated": False,

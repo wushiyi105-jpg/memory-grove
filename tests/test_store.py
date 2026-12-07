@@ -25,6 +25,11 @@ class MemoryGroveStoreTest(unittest.TestCase):
         target = self.store.get(supersedes_id) if supersedes_id else None
         return self.store.create_memory(form, expected_target_version=int(target["version"]) if target else None)
 
+    def seed_filler(self, count, prefix):
+        for index in range(count):
+            payload = {"subject": f"{prefix}{index}", "fact": f"事实{index}", "source": "填充来源"}
+            self.store.save(domain.KIND, payload, domain.create(payload))
+
     def test_atomic_create_supersedes_target_and_keeps_other_conflicts(self):
         a = self.create(fact="偏好电话")
         b = self.create(fact="偏好邮件")
@@ -159,6 +164,28 @@ class MemoryGroveStoreTest(unittest.TestCase):
         self.save()
         before = self.store.context_digest()
         self.store.create_memory({"subject": "客户A", "fact": "偏好微信", "source": "新来源"})
+        self.assertNotEqual(self.store.context_digest(), before)
+
+    def test_context_snapshot_covers_records_beyond_ui_limit(self):
+        self.create(subject="边界客户", fact="旧事实")
+        self.create(subject="边界客户", fact="新事实")
+        self.seed_filler(498, "边界填充")
+        self.assertEqual(len(self.store.context_records()), 500)
+        self.assertEqual(len(self.store.list(domain.KIND, limit=500)), 500)
+        self.assertEqual(self.store.context_digest(), domain.context_digest(self.store.context_records()))
+
+        self.seed_filler(1, "边界溢出")
+        self.assertEqual(len(self.store.context_records()), 501)
+        self.assertEqual(len(self.store.list(domain.KIND, limit=500)), 500)
+        self.assertEqual(self.store.dashboard()["total"], 501)
+        ui_ids = {item["id"] for item in self.store.list(domain.KIND, limit=500)}
+        overflow = next(item for item in self.store.context_records() if item["id"] not in ui_ids)
+        before = self.store.context_digest()
+        self.store.update_result(
+            overflow["id"],
+            {**overflow["result"], "memo": "超过UI上限但必须进入摘要"},
+            expected_version=int(overflow["version"]),
+        )
         self.assertNotEqual(self.store.context_digest(), before)
 
     def test_pending_claim_rejects_context_change(self):

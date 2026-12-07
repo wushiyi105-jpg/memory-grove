@@ -12,15 +12,10 @@ class MemoryUseCase:
         self.store = store
 
     def create(self, form: dict[str, Any]) -> dict[str, Any]:
-        records = self.store.list(domain.KIND, limit=500)
-        result = domain.create(form, existing=records)
-        item = self.store.save(domain.KIND, form, result)
-        target_id = str(result.get("supersedes_id") or "")
-        if target_id:
-            target = self.store.get(target_id)
-            if target and target.get("kind") == domain.KIND and target["result"].get("status") != "superseded":
-                self.store.supersede(target_id, item["id"], expected_version=int(target["version"]))
-        return self.store.get(item["id"]) or item
+        target_id = str(form.get("supersedes_id", "")).strip()
+        target = self.store.get(target_id) if target_id else None
+        expected = int(target["version"]) if target else None
+        return self.store.create_memory(form, expected_target_version=expected)
 
     def resolve(self, rid: str, form: dict[str, Any]) -> dict[str, Any]:
         item = self.store.get(rid)
@@ -28,15 +23,7 @@ class MemoryUseCase:
             raise ValueError("记忆不存在")
         if item["result"].get("status") != "conflict":
             raise ValueError("这条记忆当前不在冲突状态")
-        conflict_with = str(item["result"].get("conflict_with") or "")
-        result = domain.act(item, "resolve", form)
-        updated = self.store.update_result(rid, result, expected_version=int(item["version"]))
-        choice = str(form.get("choice", "")).strip() or str(form.get("note", "")).strip() or "keep_new"
-        if choice == "keep_new" and conflict_with:
-            target = self.store.get(conflict_with)
-            if target and target.get("kind") == domain.KIND and target["result"].get("status") != "superseded":
-                self.store.supersede(conflict_with, rid, expected_version=int(target["version"]))
-        return self.store.get(updated["id"]) or updated
+        return self.store.resolve_memory(rid, form, expected_version=int(item["version"]))
 
     def save_memo(self, rid: str, form: dict[str, Any]) -> dict[str, Any]:
         item = self.store.get(rid)

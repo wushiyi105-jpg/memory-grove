@@ -8,7 +8,7 @@ from typing import Any
 
 TITLE = "Memory Grove"
 TAGLINE = "给长期记忆加来源、有效期和冲突修订，避免旧事实悄悄覆盖新事实。"
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 KIND = "memory_fact"
 
 STATUS_LABEL = {
@@ -118,11 +118,57 @@ def _expired(valid_until: str, today: str | None = None) -> bool:
 
 
 def _status(valid_until: str, conflict: bool, today: str | None = None) -> str:
-    if conflict:
-        return "conflict"
     if _expired(valid_until, today):
         return "expired"
+    if conflict:
+        return "conflict"
     return "active"
+
+
+def _conflict_ids(value: Any) -> list[str]:
+    if isinstance(value, (list, tuple, set)):
+        raw = list(value)
+    else:
+        raw = str(value or "").replace("，", ",").split(",")
+    result = []
+    for item in raw:
+        text = str(item or "").strip()
+        if text and text not in result:
+            result.append(text)
+    return result
+
+
+def _conflict_detail(ids: list[str]) -> str:
+    return f"与 {'、'.join(ids)} 冲突" if ids else "无冲突"
+
+
+def _update_conflict_check(result: dict[str, Any], ids: list[str]) -> None:
+    checks = []
+    found = False
+    for check in result.get("checks", []):
+        item = dict(check)
+        if item.get("key") == "conflict":
+            item["ok"] = not ids
+            item["detail"] = _conflict_detail(ids)
+            found = True
+        checks.append(item)
+    if not found:
+        checks.append({"key": "conflict", "label": "同主题无冲突", "ok": not ids, "detail": _conflict_detail(ids)})
+    result["checks"] = checks
+
+
+def _apply_conflict_state(result: dict[str, Any], ids: list[str]) -> dict[str, Any]:
+    ids = [] if _expired(str(result.get("valid_until", ""))) else _conflict_ids(ids)
+    result["conflict_ids"] = ids
+    result["conflict_with"] = ids[0] if ids else ""
+    result["status"] = _status(str(result.get("valid_until", "")), bool(ids))
+    result["active_fact"] = result.get("fact", "") if result["status"] == "active" else ""
+    _update_conflict_check(result, ids)
+    result["summary"] = (
+        f"{result.get('subject', '')} · {result.get('fact', '')} · "
+        f"{STATUS_LABEL.get(result['status'], result['status'])}"
+    )
+    return result
 
 
 def create(p: dict[str, Any], existing: Any = None) -> dict[str, Any]:
@@ -142,52 +188,51 @@ def create(p: dict[str, Any], existing: Any = None) -> dict[str, Any]:
         if target.get("result", {}).get("status") == "superseded":
             raise ValueError("目标记忆已经被替代")
 
-    active = [
+    conflicts = [
         item
         for item in records
         if item.get("payload", {}).get("subject") == subject
-        and item.get("result", {}).get("status") == "active"
+        and item.get("result", {}).get("status") in {"active", "conflict"}
         and item.get("id") != supersedes
+        and item.get("payload", {}).get("fact") != fact
+        and not _expired(str(item.get("result", {}).get("valid_until", "")))
     ]
-    conflict = next((item for item in active if item.get("payload", {}).get("fact") != fact), None)
-    conflict_with = "" if target or not conflict else str(conflict["id"])
-    status = _status(valid_until, bool(conflict_with))
-    checks = [
-        {"key": "source", "label": "来源已记录", "ok": True, "detail": source},
-        {
-            "key": "expiry",
-            "label": "有效期格式",
-            "ok": True,
-            "detail": valid_until or "长期有效",
-        },
-        {
-            "key": "lineage",
-            "label": "替代关系",
-            "ok": True,
-            "detail": f"替代 {supersedes}" if supersedes else "新建事实",
-        },
-        {
-            "key": "conflict",
-            "label": "同主题无冲突",
-            "ok": not conflict_with,
-            "detail": f"与 {conflict_with} 冲突" if conflict_with else "无冲突",
-        },
-    ]
+    conflict_ids = _conflict_ids([str(item["id"]) for item in conflicts])
     result = {
         "subject": subject,
         "fact": fact,
         "source": source,
         "valid_until": valid_until,
         "supersedes_id": supersedes,
-        "conflict_with": conflict_with,
-        "status": status,
-        "active_fact": fact if status in {"active", "conflict"} else "",
-        "checks": checks,
+        "conflict_ids": conflict_ids,
+        "conflict_with": conflict_ids[0] if conflict_ids else "",
+        "status": _status(valid_until, bool(conflict_ids)),
+        "active_fact": fact if _status(valid_until, bool(conflict_ids)) == "active" else "",
+        "checks": [
+            {"key": "source", "label": "来源已记录", "ok": True, "detail": source},
+            {
+                "key": "expiry",
+                "label": "有效期格式",
+                "ok": True,
+                "detail": valid_until or "长期有效",
+            },
+            {
+                "key": "lineage",
+                "label": "替代关系",
+                "ok": True,
+                "detail": f"替代 {supersedes}" if supersedes else "新建事实",
+            },
+            {
+                "key": "conflict",
+                "label": "同主题无冲突",
+                "ok": not conflict_ids,
+                "detail": _conflict_detail(conflict_ids),
+            },
+        ],
         "resolution": {},
         "memo": "",
-        "summary": f"{subject} · {fact} · {STATUS_LABEL[status]}",
     }
-    return result
+    return _apply_conflict_state(result, conflict_ids)
 
 
 def act(record: dict[str, Any], action: str, form: dict[str, Any]) -> dict[str, Any]:
@@ -197,28 +242,37 @@ def act(record: dict[str, Any], action: str, form: dict[str, Any]) -> dict[str, 
     if choice not in {"keep_new", "keep_old", "retract"}:
         raise ValueError("处理方式只能是保留新事实、保留旧事实或撤回新事实")
     result = dict(record["result"])
-    if choice == "keep_old":
+    ids = _conflict_ids(result.get("conflict_ids") or result.get("conflict_with") or "")
+    target_id = str(form.get("target_id", "")).strip()
+    if target_id and target_id not in ids:
+        raise ValueError("冲突对象不在当前待处理集合中")
+    if not target_id and len(ids) > 1 and choice == "keep_new":
+        raise ValueError("存在多个冲突对象，请指定要替代的一条")
+    selected = target_id or (ids[0] if ids else "")
+    if choice == "keep_new":
+        remaining = [item for item in ids if item != selected]
+        _apply_conflict_state(result, remaining)
+        result["resolution"] = {
+            "choice": choice,
+            "target_id": selected,
+            "note": f"保留新事实，替代 {selected}" if selected else "新事实生效",
+        }
+    elif choice == "keep_old":
         result["status"] = "superseded"
         result["active_fact"] = ""
-        result["resolution"] = {"choice": choice, "note": "旧事实保留"}
-    elif choice == "retract":
-        result["status"] = "superseded"
-        result["active_fact"] = ""
-        result["resolution"] = {"choice": choice, "note": "新事实撤回"}
+        result["conflict_ids"] = []
+        result["conflict_with"] = ""
+        result["resolution"] = {"choice": choice, "target_id": selected, "note": "旧事实保留，本条标记为已替代"}
+        _update_conflict_check(result, [])
+        result["summary"] = f"{result.get('subject', '')} · 保留旧事实 · {STATUS_LABEL['superseded']}"
     else:
-        result["status"] = _status(str(result.get("valid_until", "")), False)
-        result["active_fact"] = result.get("fact", "")
-        result["resolution"] = {"choice": choice, "note": "新事实生效"}
-    result["conflict_with"] = ""
-    checks = []
-    for check in result.get("checks", []):
-        item = dict(check)
-        if item.get("key") == "conflict":
-            item["ok"] = True
-            item["detail"] = "冲突已处理"
-        checks.append(item)
-    result["checks"] = checks
-    result["summary"] = f"{result.get('subject', '')} · 冲突已处理 · {STATUS_LABEL.get(result['status'], result['status'])}"
+        result["status"] = "superseded"
+        result["active_fact"] = ""
+        result["conflict_ids"] = []
+        result["conflict_with"] = ""
+        result["resolution"] = {"choice": choice, "target_id": selected, "note": "新事实撤回"}
+        _update_conflict_check(result, [])
+        result["summary"] = f"{result.get('subject', '')} · 已撤回 · {STATUS_LABEL['superseded']}"
     return result
 
 
@@ -236,9 +290,54 @@ def superseded_result(record: dict[str, Any], new_id: str) -> dict[str, Any]:
     result["status"] = "superseded"
     result["active_fact"] = ""
     result["superseded_by"] = new_id
+    result["conflict_ids"] = []
     result["conflict_with"] = ""
+    _update_conflict_check(result, [])
     result["summary"] = f"{result.get('subject', '')} · 已被 {new_id} 替代"
     return result
+
+
+def reconcile(records: Any) -> list[dict[str, Any]]:
+    """Recompute every live record in each subject from the same in-memory set.
+
+    The caller must run this inside one SQLite write transaction and persist the
+    returned changes with their observed versions.
+    """
+    items = _records(records)
+    updates: dict[str, dict[str, Any]] = {}
+    subjects = {str(item.get("payload", {}).get("subject", "")) for item in items}
+    for subject in subjects:
+        group = [item for item in items if str(item.get("payload", {}).get("subject", "")) == subject]
+        live = [
+            item
+            for item in group
+            if item.get("result", {}).get("status") in {"active", "conflict"}
+            and not _expired(str(item.get("result", {}).get("valid_until", "")))
+        ]
+        for item in group:
+            current = item.get("result", {})
+            if current.get("status") == "superseded":
+                continue
+            valid_until = str(current.get("valid_until", ""))
+            if _expired(valid_until):
+                desired = dict(current)
+                desired["status"] = "expired"
+                desired["active_fact"] = ""
+                desired["conflict_ids"] = []
+                desired["conflict_with"] = ""
+                _update_conflict_check(desired, [])
+                desired["summary"] = f"{subject} · {current.get('fact', '')} · {STATUS_LABEL['expired']}"
+            else:
+                others = [
+                    other
+                    for other in live
+                    if other.get("id") != item.get("id")
+                    and other.get("payload", {}).get("fact") != item.get("payload", {}).get("fact")
+                ]
+                desired = _apply_conflict_state(dict(current), [str(other["id"]) for other in others])
+            if digest(snapshot(desired)) != digest(snapshot(current)):
+                updates[str(item["id"])] = desired
+    return [{"id": rid, "result": result} for rid, result in updates.items()]
 
 
 def snapshot(result: dict[str, Any]) -> dict[str, Any]:
@@ -248,6 +347,8 @@ def snapshot(result: dict[str, Any]) -> dict[str, Any]:
         "source": result.get("source"),
         "valid_until": result.get("valid_until"),
         "supersedes_id": result.get("supersedes_id"),
+        "superseded_by": result.get("superseded_by", ""),
+        "conflict_ids": result.get("conflict_ids", []),
         "conflict_with": result.get("conflict_with"),
         "status": result.get("status"),
         "active_fact": result.get("active_fact"),
@@ -257,8 +358,15 @@ def snapshot(result: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def memory_context(records: list[dict[str, Any]]) -> dict[str, Any]:
+def context_digest(records: Any) -> str:
+    items = sorted(_records(records), key=lambda item: str(item.get("id", "")))
+    return digest([{"id": item.get("id"), "result": snapshot(item.get("result", {}))} for item in items])
+
+
+def memory_context(records: list[dict[str, Any]], subject: str | None = None) -> dict[str, Any]:
     items = _records(records)
+    if subject is not None:
+        items = [item for item in items if str(item.get("payload", {}).get("subject", "")) == subject]
     active = [item for item in items if item["result"].get("status") == "active"]
     conflicts = [item for item in items if item["result"].get("status") == "conflict"]
     expired = [item for item in items if item["result"].get("status") == "expired"]
@@ -288,6 +396,7 @@ def memory_context(records: list[dict[str, Any]]) -> dict[str, Any]:
                 "subject": item["payload"].get("subject"),
                 "fact": item["result"].get("fact"),
                 "source": item["result"].get("source"),
+                "conflict_ids": _conflict_ids(item["result"].get("conflict_ids") or item["result"].get("conflict_with") or ""),
                 "conflict_with": item["result"].get("conflict_with"),
             }
             for item in conflicts
@@ -320,7 +429,7 @@ def local_output(capability: str, item: dict[str, Any], records: list[dict[str, 
         else:
             verdict, risk = "usable", "low"
         findings = [
-            {"qid": entry["id"], "finding": f"{entry['subject']} 与 {entry['conflict_with']} 冲突"}
+            {"qid": entry["id"], "finding": f"{entry['subject']} 与 {'、'.join(entry['conflict_ids'])} 冲突"}
             for entry in context["conflict_items"][:5]
         ] + [
             {"qid": entry["id"], "finding": f"{entry['subject']} 已过期"}
@@ -355,7 +464,7 @@ def local_output(capability: str, item: dict[str, Any], records: list[dict[str, 
     if capability == "generate":
         suggestions = []
         for entry in context["conflict_items"]:
-            suggestions.append({"qid": entry["id"], "suggestion": f"核对 {entry['subject']} 的新旧来源；若新来源可信，保留新事实并替代 {entry['conflict_with']}"})
+            suggestions.append({"qid": entry["id"], "suggestion": f"核对 {entry['subject']} 的新旧来源；若新来源可信，保留新事实并逐条替代 {'、'.join(entry['conflict_ids'])}"})
         for entry in context["expired_items"]:
             suggestions.append({"qid": entry["id"], "suggestion": f"将 {entry['subject']} 标记为过期，补充新来源后再写入"})
         if not suggestions:
@@ -367,21 +476,21 @@ def local_output(capability: str, item: dict[str, Any], records: list[dict[str, 
     raise ValueError("未知模型能力")
 
 
-def _local_observe(records: list[dict[str, Any]]) -> dict[str, Any]:
-    context = memory_context(records)
+def _local_observe(records: list[dict[str, Any]], subject: str | None = None) -> dict[str, Any]:
+    context = memory_context(records, subject)
     steps: list[dict[str, Any]] = []
-    first = run_tool(records, "list_conflicts")
+    first = run_tool(records, "list_conflicts", subject=subject)
     steps.append({"tool": "list_conflicts", "args": {}, "result": first, "reason": "先确认冲突数量"})
     if first["count"]:
         fact_id = first["conflicts"][0]["id"]
-        detail = run_tool(records, "fact_detail", {"id": fact_id})
+        detail = run_tool(records, "fact_detail", {"id": fact_id}, subject=subject)
         steps.append({"tool": "fact_detail", "args": {"id": fact_id}, "result": detail, "reason": "读取首个冲突的事实与来源"})
         branch = "conflicts"
     else:
         branch = "clean"
-    policy = run_tool(records, "source_policy")
+    policy = run_tool(records, "source_policy", subject=subject)
     steps.append({"tool": "source_policy", "args": {}, "result": policy, "reason": "核对来源与有效期规则"})
-    finish = run_tool(records, "finish")
+    finish = run_tool(records, "finish", subject=subject)
     steps.append({"tool": "finish", "args": {}, "result": finish, "reason": "已获得足够信息，结束观察"})
     return {
         "title": "观察结论",
@@ -392,8 +501,8 @@ def _local_observe(records: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def local_observe(records: list[dict[str, Any]]) -> dict[str, Any]:
-    return _local_observe(records)
+def local_observe(records: list[dict[str, Any]], subject: str | None = None) -> dict[str, Any]:
+    return _local_observe(records, subject)
 
 
 TOOL_SPECS = [
@@ -404,9 +513,15 @@ TOOL_SPECS = [
 ]
 
 
-def run_tool(records: list[dict[str, Any]], tool: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
+def run_tool(
+    records: list[dict[str, Any]],
+    tool: str,
+    args: dict[str, Any] | None = None,
+    *,
+    subject: str | None = None,
+) -> dict[str, Any]:
     args = args or {}
-    context = memory_context(records)
+    context = memory_context(records, subject)
     if tool == "list_conflicts":
         return {"tool": tool, "count": context["conflicts"], "conflicts": context["conflict_items"]}
     if tool == "fact_detail":
@@ -416,6 +531,8 @@ def run_tool(records: list[dict[str, Any]], tool: str, args: dict[str, Any] | No
         record = next((item for item in _records(records) if item.get("id") == fact_id), None)
         if not record:
             raise ValueError(f"记忆不存在：{fact_id}")
+        if subject is not None and str(record.get("payload", {}).get("subject", "")) != subject:
+            raise ValueError("只能读取当前主题内的记忆")
         return {"tool": tool, "record": {"id": record["id"], "payload": record["payload"], "result": record["result"]}}
     if tool == "source_policy":
         return {
@@ -425,6 +542,7 @@ def run_tool(records: list[dict[str, Any]], tool: str, args: dict[str, Any] | No
                 "同一主题只能有一条生效事实",
                 "有效期过后不得继续当作当前事实",
                 "冲突必须由人确认保留哪一条",
+                "同一主题存在多条不同事实时，必须保留尚未解决的冲突，逐条处理",
             ],
         }
     if tool == "finish":

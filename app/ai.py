@@ -37,6 +37,7 @@ def _context(item: dict[str, Any], records: list[dict[str, Any]]) -> dict[str, A
         "source": result.get("source"),
         "valid_until": result.get("valid_until"),
         "status": result.get("status"),
+        "conflict_ids": result.get("conflict_ids", []),
         "conflict_with": result.get("conflict_with"),
         "checks": result.get("checks", []),
         "memory": context,
@@ -181,7 +182,7 @@ def preview(
     ctx = store.config_context()
     if ctx["settings"]["mode"] == "local":
         if capability == "observe":
-            output = domain.local_observe(records)
+            output = domain.local_observe(records, str(item["result"].get("subject", "")))
         else:
             output = domain.local_output(capability, item, records)
         run = store.save_run(
@@ -208,6 +209,7 @@ def preview(
         request_snapshot=domain.snapshot(item["result"]),
         config_snapshot=ctx["config_snapshot"],
         record_version=int(item["version"]),
+        context_digest=domain.context_digest(records),
     )
     return {"kind": "pending", "pending": pending}
 
@@ -271,9 +273,10 @@ def confirm(
                 input_data=input_data,
             )
             return {"kind": "run", "run": run}
+        store.assert_claim_current(claimed)
         records = store.list(domain.KIND, limit=500)
         tool = output["action"]
-        tool_result = domain.run_tool(records, tool, output.get("args") or {})
+        tool_result = domain.run_tool(records, tool, output.get("args") or {}, subject=str(item["result"].get("subject", "")))
         history = claimed["tool_history"] + [
             {"tool": tool, "args": output.get("args") or {}, "result": tool_result, "reason": output.get("reason", "")}
         ]

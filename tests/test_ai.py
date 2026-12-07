@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,6 +17,30 @@ class FakeGateway:
         self.calls.append({"base_url": base_url, "api_key": api_key, "model": model, "messages": messages})
         content = self.contents.pop(0) if self.contents else '{"action":"finish","args":{},"reason":"done"}'
         return ModelResult(content=content, input_tokens=10, output_tokens=5, latency_ms=7)
+
+
+class BranchingGateway:
+    """Choose the next tool from the last tool result, not a scripted queue."""
+
+    def __init__(self):
+        self.calls = []
+
+    def complete(self, *, base_url, api_key, model, messages, max_tokens, timeout):
+        self.calls.append({"messages": messages})
+        prompt = json.loads(messages[1]["content"])
+        history = prompt.get("history", [])
+        if not history:
+            content = {"action": "list_conflicts", "args": {}, "reason": "scan conflicts"}
+        elif history[-1]["tool"] == "list_conflicts":
+            if history[-1]["result"]["count"]:
+                first = history[-1]["result"]["conflicts"][0]["id"]
+                content = {"action": "fact_detail", "args": {"id": first}, "reason": "read one conflict"}
+            else:
+                content = {"action": "finish", "args": {}, "reason": "no conflicts, finish"}
+        else:
+            content = {"action": "finish", "args": {}, "reason": "tool result read, finish"}
+        return ModelResult(content=json.dumps(content), input_tokens=10, output_tokens=5, latency_ms=7)
+
 
 
 class MemoryGroveAITest(unittest.TestCase):
@@ -72,9 +97,9 @@ class MemoryGroveAITest(unittest.TestCase):
 
     def test_observe_chain_uses_tool_results_and_atomic_next_pending(self):
         old_payload = {"subject": "客户A", "fact": "偏好电话", "source": "旧纪要"}
-        old = self.store.save(domain.KIND, old_payload, domain.create(old_payload))
+        old = self.store.create_memory(old_payload)
         conflict_payload = {"subject": "客户A", "fact": "偏好邮件", "source": "新纪要"}
-        conflict = self.store.save(domain.KIND, conflict_payload, domain.create(conflict_payload, existing=[old]))
+        conflict = self.store.create_memory(conflict_payload)
         self.assertEqual(conflict["result"]["status"], "conflict")
         self.configure_byok()
         pending = ai.preview(self.store, conflict, "observe")["pending"]
@@ -98,6 +123,47 @@ class MemoryGroveAITest(unittest.TestCase):
         steps = outcome["run"]["output"]["steps"]
         self.assertEqual([step["tool"] for step in steps], ["list_conflicts", "fact_detail", "source_policy", "finish"])
         self.assertEqual(steps[1]["args"]["id"], old["id"])
+
+    def _run_observe(self, item, gateway):
+        pending = ai.preview(self.store, item, "observe")["pending"]
+        outcome = {"kind": "pending", "pending": pending}
+        for _ in range(4):
+            outcome = ai.confirm(self.store, outcome["pending"]["id"], item, gateway=gateway)
+            if outcome["kind"] == "run":
+                return outcome["run"]
+        raise AssertionError("observe did not finish within four confirmations")
+
+    def test_observe_branches_follow_actual_tool_results(self):
+        self.configure_byok()
+        old = self.store.create_memory({"subject": "客户A", "fact": "偏好电话", "source": "旧纪要"})
+        conflict = self.store.create_memory({"subject": "客户A", "fact": "偏好邮件", "source": "新纪要"})
+        clean = self.store.create_memory({"subject": "客户B", "fact": "偏好邮件", "source": "新纪要"})
+        conflict_gateway = BranchingGateway()
+        conflict_run = self._run_observe(conflict, conflict_gateway)
+        clean_gateway = BranchingGateway()
+        clean_run = self._run_observe(clean, clean_gateway)
+        conflict_tools = [step["tool"] for step in conflict_run["output"]["steps"]]
+        clean_tools = [step["tool"] for step in clean_run["output"]["steps"]]
+        self.assertEqual(conflict_tools, ["list_conflicts", "fact_detail", "finish"])
+        self.assertEqual(clean_tools, ["list_conflicts", "finish"])
+        self.assertIn(conflict_run["output"]["steps"][1]["args"]["id"], {old["id"], conflict["id"]})
+        self.assertEqual(len(conflict_gateway.calls), 3)
+        self.assertEqual(len(clean_gateway.calls), 2)
+        conflict_second = json.loads(conflict_gateway.calls[1]["messages"][1]["content"])
+        conflict_third = json.loads(conflict_gateway.calls[2]["messages"][1]["content"])
+        clean_second = json.loads(clean_gateway.calls[1]["messages"][1]["content"])
+        self.assertEqual(conflict_second["history"][-1]["tool"], "list_conflicts")
+        self.assertEqual(conflict_second["history"][-1]["result"]["count"], 1)
+        self.assertEqual(conflict_third["history"][-1]["tool"], "fact_detail")
+        self.assertEqual(clean_second["history"][-1]["result"]["count"], 0)
+
+    def test_observe_pending_rejects_change_to_whole_memory_set(self):
+        self.configure_byok()
+        pending = ai.preview(self.store, self.item, "observe")["pending"]
+        self.store.create_memory({"subject": "客户B", "fact": "新主题", "source": "新来源"})
+        with self.assertRaisesRegex(ValueError, "作废"):
+            ai.confirm(self.store, pending["id"], self.item, gateway=BranchingGateway())
+        self.assertEqual(self.store.get_pending(pending["id"])["status"], "stale")
 
     def test_completed_pending_recover_does_not_call_model_again(self):
         self.configure_byok()

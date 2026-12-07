@@ -101,15 +101,176 @@ class Store:
         expected_version: int,
     ) -> dict[str, Any]:
         with self._db() as conn:
-            cursor = conn.execute(
-                "UPDATE records SET result = ?, updated_at = ?, version = version + 1 "
-                "WHERE id = ? AND version = ?",
-                (json.dumps(result, ensure_ascii=False), _now(), rid, expected_version),
+            self._write_record_result(conn, rid, result, expected_version=expected_version)
+            conn.commit()
+        return self.get(rid)
+
+    def _write_record_result(
+        self,
+        conn: sqlite3.Connection,
+        rid: str,
+        result: dict[str, Any],
+        *,
+        expected_version: int,
+    ) -> None:
+        cursor = conn.execute(
+            "UPDATE records SET result = ?, updated_at = ?, version = version + 1 "
+            "WHERE id = ? AND version = ?",
+            (json.dumps(result, ensure_ascii=False), _now(), rid, expected_version),
+        )
+        if cursor.rowcount != 1:
+            raise ValueError("记忆在提交前发生变化，请刷新后重试")
+
+    def _records_in_conn(self, conn: sqlite3.Connection) -> list[dict[str, Any]]:
+        from . import domain
+
+        rows = conn.execute("SELECT * FROM records WHERE kind = ?", (domain.KIND,)).fetchall()
+        return [_public(row) for row in rows]
+
+    def create_memory(
+        self,
+        form: dict[str, Any],
+        *,
+        expected_target_version: int | None = None,
+    ) -> dict[str, Any]:
+        """Create a fact and reconcile every affected record in one transaction."""
+        from . import domain
+
+        conn = self._conn()
+        new_id = uuid.uuid4().hex[:12]
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            records = self._records_in_conn(conn)
+            target_id = str(form.get("supersedes_id", "")).strip()
+            target = next((item for item in records if item.get("id") == target_id), None) if target_id else None
+            if target_id and not target:
+                raise ValueError("要替代的记忆不存在")
+            if target:
+                if expected_target_version is not None and int(target["version"]) != int(expected_target_version):
+                    raise ValueError("目标记忆在提交前发生变化，请刷新后重试")
+                if target.get("payload", {}).get("subject") != str(form.get("subject", "")).strip():
+                    raise ValueError("只能替代同一记忆主题的事实")
+                if target["result"].get("status") == "superseded":
+                    raise ValueError("目标记忆已经被替代")
+
+            result = domain.create(form, existing=records)
+            payload = {
+                "subject": result["subject"],
+                "fact": result["fact"],
+                "source": result["source"],
+                "valid_until": result["valid_until"],
+                "supersedes_id": result["supersedes_id"],
+            }
+            new_item = {
+                "id": new_id,
+                "kind": domain.KIND,
+                "payload": payload,
+                "result": result,
+                "created_at": _now(),
+                "updated_at": _now(),
+                "version": 0,
+            }
+            if target:
+                superseded = domain.superseded_result(target, new_id)
+                self._write_record_result(conn, target["id"], superseded, expected_version=int(target["version"]))
+                target = {**target, "result": superseded, "version": int(target["version"]) + 1}
+                records = [target if item["id"] == target["id"] else item for item in records]
+            working = records + [new_item]
+            changes = domain.reconcile(working)
+            for change in changes:
+                if change["id"] == new_id:
+                    new_item["result"] = change["result"]
+                    continue
+                current = next(item for item in records if item["id"] == change["id"])
+                self._write_record_result(
+                    conn,
+                    change["id"],
+                    change["result"],
+                    expected_version=int(current["version"]),
+                )
+            conn.execute(
+                "INSERT INTO records (id, kind, payload, result, created_at, updated_at, version) "
+                "VALUES (?, ?, ?, ?, ?, ?, 0)",
+                (
+                    new_id,
+                    domain.KIND,
+                    json.dumps(payload, ensure_ascii=False),
+                    json.dumps(new_item["result"], ensure_ascii=False),
+                    new_item["created_at"],
+                    new_item["updated_at"],
+                ),
             )
             conn.commit()
-            if cursor.rowcount != 1:
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        item = self.get(new_id)
+        if not item:
+            raise ValueError("记忆写入失败")
+        return item
+
+    def resolve_memory(
+        self,
+        rid: str,
+        form: dict[str, Any],
+        *,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
+        """Resolve one conflict and reconcile the remaining subject atomically."""
+        from . import domain
+
+        conn = self._conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            records = self._records_in_conn(conn)
+            current = next((item for item in records if item.get("id") == rid), None)
+            if not current:
+                raise ValueError("记忆不存在")
+            if expected_version is not None and int(current["version"]) != int(expected_version):
                 raise ValueError("记忆在提交前发生变化，请刷新后重试")
-        return self.get(rid)
+            if current["result"].get("status") != "conflict":
+                raise ValueError("这条记忆当前不在冲突状态")
+            choice = str(form.get("choice", "")).strip() or str(form.get("note", "")).strip() or "keep_new"
+            result = domain.act(current, "resolve", form)
+            target_id = str(result.get("resolution", {}).get("target_id", "") or "")
+            if choice == "keep_new" and target_id:
+                target = next((item for item in records if item.get("id") == target_id), None)
+                if not target:
+                    raise ValueError("冲突对象不存在")
+                if target["result"].get("status") == "superseded":
+                    raise ValueError("冲突对象已经被替代")
+                superseded = domain.superseded_result(target, rid)
+                self._write_record_result(conn, target["id"], superseded, expected_version=int(target["version"]))
+                target = {**target, "result": superseded, "version": int(target["version"]) + 1}
+                records = [target if item["id"] == target["id"] else item for item in records]
+            current = {**current, "result": result, "version": int(current["version"]) + 1}
+            records = [current if item["id"] == rid else item for item in records]
+            changes = domain.reconcile(records)
+            for change in changes:
+                if change["id"] == rid:
+                    result = change["result"]
+                    continue
+                stored = next(item for item in records if item["id"] == change["id"])
+                self._write_record_result(
+                    conn,
+                    change["id"],
+                    change["result"],
+                    expected_version=int(stored["version"]),
+                )
+            self._write_record_result(conn, rid, result, expected_version=int(current["version"]) - 1)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        item = self.get(rid)
+        if not item:
+            raise ValueError("记忆不存在")
+        return item
+
 
     def save_memo(self, rid: str, memo: str, *, expected_version: int) -> dict[str, Any]:
         from . import domain
@@ -307,6 +468,18 @@ class Store:
     def key_fingerprint(self) -> str:
         return self.get_settings()["api_key_fingerprint"]
 
+    def context_digest(self) -> str:
+        from . import domain
+
+        return domain.context_digest(self.list(domain.KIND, limit=500))
+
+    def assert_claim_current(self, claimed: dict[str, Any]) -> None:
+        conn = self._conn()
+        try:
+            self._assert_claim_current(conn, claimed)
+        finally:
+            conn.close()
+
     # ---- pending confirmations ------------------------------------------
     def _insert_pending(
         self,
@@ -329,6 +502,7 @@ class Store:
         tool_history: list[dict[str, Any]],
         previous_pending_id: str,
         ttl_seconds: int,
+        context_digest: str,
     ) -> None:
         now = datetime.now(timezone.utc)
         expires = now + timedelta(seconds=ttl_seconds)
@@ -337,8 +511,8 @@ class Store:
             "id, record_id, capability, payload, messages, preview, request_json, provider, model, "
             "status, error, created_at, expires_at, request_digest, config_digest, send_digest, "
             "request_snapshot, config_snapshot, attempted_at, step, tool_history, record_version, "
-            "previous_pending_id, claim_token"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, '')",
+            "previous_pending_id, claim_token, context_digest"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, '', ?)",
             (
                 rid,
                 record_id,
@@ -360,6 +534,7 @@ class Store:
                 json.dumps(tool_history, ensure_ascii=False),
                 int(record_version),
                 previous_pending_id,
+                context_digest,
             ),
         )
 
@@ -382,6 +557,7 @@ class Store:
         tool_history: list[dict[str, Any]] | None = None,
         previous_pending_id: str = "",
         ttl_seconds: int = 600,
+        context_digest: str = "",
     ) -> dict[str, Any]:
         rid = uuid.uuid4().hex[:12]
         with self._db() as conn:
@@ -404,6 +580,7 @@ class Store:
                 tool_history=tool_history or [],
                 previous_pending_id=previous_pending_id,
                 ttl_seconds=ttl_seconds,
+                context_digest=context_digest,
             )
             conn.commit()
         return self.get_pending(rid, record_id)
@@ -500,6 +677,9 @@ class Store:
                 reasons.append("记忆内容")
             if pending_snapshot != domain.snapshot(json.loads(record["result"])):
                 reasons.append("记忆快照")
+            current_context_digest = domain.context_digest(self._records_in_conn(conn))
+            if not row["context_digest"] or row["context_digest"] != current_context_digest:
+                reasons.append("记忆集")
             if row["config_digest"] != current_config_digest:
                 reasons.append("模型配置或 Key")
             if config_digest is not None and config_digest != current_config_digest:
@@ -599,6 +779,9 @@ class Store:
             raise ValueError("模型配置或 Key 在模型返回前发生变化，结果未写入")
         if int(record["version"] or 0) != int(claimed["record_version"]):
             raise ValueError("记忆在模型返回前发生变化，结果未写入")
+        current_context_digest = domain.context_digest(self._records_in_conn(conn))
+        if not claimed.get("context_digest") or claimed["context_digest"] != current_context_digest:
+            raise ValueError("记忆集在模型返回前发生变化，结果未写入")
 
     def finish_pending(
         self,
@@ -697,6 +880,7 @@ class Store:
                 tool_history=next_tool_history,
                 previous_pending_id=claimed["id"],
                 ttl_seconds=ttl_seconds,
+                context_digest=claimed["context_digest"],
             )
             cursor = conn.execute(
                 "UPDATE ai_pending SET status='completed', finished_at=?, claim_token='', next_pending_id=? "

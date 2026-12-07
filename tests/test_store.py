@@ -1,5 +1,6 @@
 import sqlite3
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -18,6 +19,155 @@ class MemoryGroveStoreTest(unittest.TestCase):
     def save(self, subject="客户A", fact="偏好邮件", source="会议纪要"):
         payload = {"subject": subject, "fact": fact, "source": source}
         return self.store.save(domain.KIND, payload, domain.create(payload))
+
+    def create(self, subject="客户A", fact="偏好邮件", source="会议纪要", supersedes_id=""):
+        form = {"subject": subject, "fact": fact, "source": source, "supersedes_id": supersedes_id}
+        target = self.store.get(supersedes_id) if supersedes_id else None
+        return self.store.create_memory(form, expected_target_version=int(target["version"]) if target else None)
+
+    def test_atomic_create_supersedes_target_and_keeps_other_conflicts(self):
+        a = self.create(fact="偏好电话")
+        b = self.create(fact="偏好邮件")
+        c = self.create(fact="偏好短信")
+        self.assertEqual(a["result"]["status"], "conflict")
+        self.assertEqual(set(a["result"]["conflict_ids"]), {b["id"], c["id"]})
+        replacement = self.create(fact="偏好微信", supersedes_id=a["id"])
+        self.assertEqual(self.store.get(a["id"])["result"]["status"], "superseded")
+        self.assertEqual(replacement["result"]["status"], "conflict")
+        self.assertEqual(set(replacement["result"]["conflict_ids"]), {b["id"], c["id"]})
+        self.assertNotEqual(replacement["result"]["conflict_with"], "")
+
+    def test_resolve_one_conflict_does_not_clear_remaining(self):
+        a = self.create(fact="一")
+        b = self.create(fact="二")
+        c = self.create(fact="三")
+        self.assertEqual(set(c["result"]["conflict_ids"]), {a["id"], b["id"]})
+        updated = self.store.resolve_memory(c["id"], {"choice": "keep_new", "target_id": a["id"]}, expected_version=c["version"])
+        self.assertEqual(updated["result"]["status"], "conflict")
+        self.assertEqual(updated["result"]["conflict_ids"], [b["id"]])
+        self.assertEqual(self.store.get(a["id"])["result"]["status"], "superseded")
+        final = self.store.resolve_memory(c["id"], {"choice": "keep_new", "target_id": b["id"]}, expected_version=updated["version"])
+        self.assertEqual(final["result"]["status"], "active")
+        self.assertEqual(final["result"]["conflict_ids"], [])
+
+    def test_keep_old_and_retract_are_atomic(self):
+        old = self.create(fact="旧")
+        new = self.create(fact="新")
+        kept = self.store.resolve_memory(new["id"], {"choice": "keep_old"}, expected_version=new["version"])
+        self.assertEqual(kept["result"]["status"], "superseded")
+        self.assertEqual(self.store.get(old["id"])["result"]["status"], "active")
+        third = self.create(fact="第三")
+        fourth = self.create(fact="第四")
+        retracted = self.store.resolve_memory(fourth["id"], {"choice": "retract"}, expected_version=fourth["version"])
+        self.assertEqual(retracted["result"]["status"], "superseded")
+        self.assertEqual(self.store.get(third["id"])["result"]["status"], "active")
+
+    def test_atomic_create_rolls_back_when_target_update_fails(self):
+        old = self.create(fact="旧")
+        before = len(self.store.list(domain.KIND, limit=500))
+        with sqlite3.connect(self.store.path) as conn:
+            conn.execute(
+                "CREATE TRIGGER fail_target BEFORE UPDATE ON records "
+                f"WHEN NEW.id = '{old['id']}' BEGIN SELECT RAISE(ABORT, 'boom'); END"
+            )
+            conn.commit()
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.create(fact="新", supersedes_id=old["id"])
+        self.assertEqual(self.store.get(old["id"])["result"]["status"], "active")
+        self.assertEqual(len(self.store.list(domain.KIND, limit=500)), before)
+
+    def test_atomic_create_rolls_back_when_reconcile_update_fails(self):
+        first = self.create(fact="旧一")
+        second = self.create(fact="旧二")
+        before = {item["id"]: item["version"] for item in self.store.list(domain.KIND, limit=500)}
+        with sqlite3.connect(self.store.path) as conn:
+            conn.execute(
+                "CREATE TRIGGER fail_reconcile BEFORE UPDATE ON records "
+                f"WHEN NEW.id = '{first['id']}' BEGIN SELECT RAISE(ABORT, 'boom'); END"
+            )
+            conn.commit()
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.create(fact="新三")
+        after = {item["id"]: item["version"] for item in self.store.list(domain.KIND, limit=500)}
+        self.assertEqual(before, after)
+        self.assertEqual(self.store.get(first["id"])["result"]["status"], "conflict")
+        self.assertEqual(self.store.get(second["id"])["result"]["status"], "conflict")
+
+    def test_concurrent_create_does_not_leave_two_active_facts(self):
+        barrier = threading.Barrier(2)
+        errors = []
+
+        def worker(fact):
+            try:
+                barrier.wait(timeout=5)
+                self.create(fact=fact)
+            except Exception as exc:  # pragma: no cover - failure path
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(fact,)) for fact in ("并发一", "并发二")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertFalse(errors)
+        items = [item for item in self.store.list(domain.KIND, limit=500) if item["result"].get("subject") == "客户A"]
+        self.assertEqual(len(items), 2)
+        self.assertTrue(all(item["result"]["status"] == "conflict" for item in items))
+        self.assertEqual(sum(1 for item in items if item["result"]["status"] == "active"), 0)
+
+    def test_concurrent_resolve_has_one_winner_without_partial_state(self):
+        old = self.create(fact="旧")
+        new = self.create(fact="新")
+        barrier = threading.Barrier(2)
+        outcomes = []
+
+        def worker():
+            try:
+                barrier.wait(timeout=5)
+                self.store.resolve_memory(
+                    new["id"],
+                    {"choice": "keep_new", "target_id": old["id"]},
+                    expected_version=new["version"],
+                )
+                outcomes.append("ok")
+            except ValueError as exc:
+                outcomes.append(str(exc))
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(outcomes.count("ok"), 1)
+        self.assertEqual(len(outcomes), 2)
+        self.assertNotIn("active", [self.store.get(old["id"])["result"]["status"]])
+        self.assertEqual(self.store.get(new["id"])["result"]["status"], "active")
+        self.assertEqual(self.store.get(new["id"])["result"]["conflict_ids"], [])
+
+    def test_resolve_rejects_stale_version_without_partial_change(self):
+        old = self.create(fact="旧")
+        new = self.create(fact="新")
+        stale_version = int(new["version"])
+        self.store.update_result(new["id"], {**new["result"], "memo": "changed"}, expected_version=stale_version)
+        with self.assertRaisesRegex(ValueError, "发生变化"):
+            self.store.resolve_memory(new["id"], {"choice": "keep_new", "target_id": old["id"]}, expected_version=stale_version)
+        self.assertEqual(self.store.get(old["id"])["result"]["status"], "conflict")
+        self.assertEqual(self.store.get(new["id"])["result"]["status"], "conflict")
+
+    def test_context_digest_changes_when_related_set_changes(self):
+        self.save()
+        before = self.store.context_digest()
+        self.store.create_memory({"subject": "客户A", "fact": "偏好微信", "source": "新来源"})
+        self.assertNotEqual(self.store.context_digest(), before)
+
+    def test_pending_claim_rejects_context_change(self):
+        item = self.save()
+        self.configure_byok()
+        pending = self.make_pending(item)
+        self.store.create_memory({"subject": "客户B", "fact": "另一主题", "source": "新来源"})
+        with self.assertRaisesRegex(ValueError, "作废"):
+            self.claim(pending, item)
+        self.assertEqual(self.store.get_pending(pending["id"])["status"], "stale")
 
     def configure_byok(self, limit=20, model="gpt-test"):
         self.store.save_settings(
@@ -56,6 +206,7 @@ class MemoryGroveStoreTest(unittest.TestCase):
             request_snapshot=snapshot,
             config_snapshot=ctx["config_snapshot"],
             record_version=int(item["version"]),
+            context_digest=self.store.context_digest(),
         )
 
     def claim(self, pending, item):
@@ -68,12 +219,12 @@ class MemoryGroveStoreTest(unittest.TestCase):
             record_version=int(item["version"]),
         )
 
-    def test_schema_is_version_four(self):
+    def test_schema_is_version_five(self):
         with sqlite3.connect(self.store.path) as conn:
             version = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
             columns = {row[1] for row in conn.execute("PRAGMA table_info(ai_pending)")}
-        self.assertEqual(version, 4)
-        self.assertTrue({"next_pending_id", "previous_pending_id", "run_id", "claim_token", "record_version"} <= columns)
+        self.assertEqual(version, 5)
+        self.assertTrue({"next_pending_id", "previous_pending_id", "run_id", "claim_token", "record_version", "context_digest"} <= columns)
 
     def test_save_and_conditional_update(self):
         item = self.save()

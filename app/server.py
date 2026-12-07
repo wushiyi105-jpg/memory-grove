@@ -25,7 +25,7 @@ def _html(body: str, code: int = 200) -> tuple[int, str, str]:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "MemoryGrove/0.2"
+    server_version = "MemoryGrove/0.2.1"
 
     def _send(self, code: int, content_type: str, body: str, headers: dict[str, str] | None = None) -> None:
         data = body.encode("utf-8")

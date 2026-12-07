@@ -9,6 +9,21 @@ from .model import ModelResult
 class MemoryStorePort(Protocol):
     def save(self, kind: str, payload: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]: ...
 
+    def create_memory(
+        self,
+        form: dict[str, Any],
+        *,
+        expected_target_version: int | None = None,
+    ) -> dict[str, Any]: ...
+
+    def resolve_memory(
+        self,
+        rid: str,
+        form: dict[str, Any],
+        *,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]: ...
+
     def get(self, rid: str) -> dict[str, Any] | None: ...
 
     def list(self, kind: str | None = None, limit: int = 100) -> list[dict[str, Any]]: ...

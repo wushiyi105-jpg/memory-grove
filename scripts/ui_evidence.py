@@ -28,7 +28,6 @@ from app.use_cases import MemoryUseCase
 
 class SyntheticModel(BaseHTTPRequestHandler):
     calls = 0
-    detail_id = ""
 
     def _json(self, payload: dict) -> None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -46,10 +45,18 @@ class SyntheticModel(BaseHTTPRequestHandler):
         history = prompt.get("history", [])
         if not history:
             content = {"action": "list_conflicts", "args": {}, "reason": "先列同主题冲突"}
-        elif len(history) == 1:
-            content = {"action": "fact_detail", "args": {"id": type(self).detail_id}, "reason": "读取冲突事实详情"}
+        elif history[-1]["tool"] == "list_conflicts":
+            result = history[-1]["result"]
+            if result["count"]:
+                content = {
+                    "action": "fact_detail",
+                    "args": {"id": result["conflicts"][0]["id"]},
+                    "reason": "按 list_conflicts 的实际结果读取一条冲突",
+                }
+            else:
+                content = {"action": "finish", "args": {}, "reason": "list_conflicts 显示没有冲突，直接结束"}
         else:
-            content = {"action": "finish", "args": {}, "reason": "已核对冲突与来源规则"}
+            content = {"action": "finish", "args": {}, "reason": "已核对工具结果"}
         self._json(
             {
                 "choices": [{"message": {"content": json.dumps(content, ensure_ascii=False)}}],
@@ -166,9 +173,18 @@ def main() -> None:
                 "source": "2026-12-06 财务邮件",
             }
         )
-        SyntheticModel.detail_id = old_b
+        extra_b = create(
+            {
+                "subject": "客户B的开票信息",
+                "fact": "开电子发票",
+                "source": "2026-12-07 财务补充",
+            }
+        )
+        clean_c = create({"subject": "客户C的结算周期", "fact": "每月 5 日结算", "source": "2026-12 合同"})
         if store.get(conflict_b)["result"]["status"] != "conflict":
             raise AssertionError("seed conflict was not detected")
+        if set(store.get(conflict_b)["result"]["conflict_ids"]) != {old_b, extra_b}:
+            raise AssertionError("multi-conflict ids were truncated")
 
         store.save_settings(
             {
@@ -246,6 +262,26 @@ def main() -> None:
             if status != 303:
                 raise AssertionError(f"observe finish failed: {status} {body[:200]}")
             runs["observe"] = location.rsplit("/", 1)[-1]
+
+            status, location, _ = post(port, f"/app/memories/{clean_c}/ai/observe", {})
+            if status != 303:
+                raise AssertionError("clean observe preview failed")
+            clean_pending_one = location.rsplit("/", 1)[-1]
+            status, location, body = post(port, f"/app/ai/pending/{clean_pending_one}/confirm", {"record_id": clean_c})
+            if status != 303:
+                raise AssertionError(f"clean observe first step failed: {status} {body[:200]}")
+            clean_pending_two = location.rsplit("/", 1)[-1]
+            status, location, body = post(port, f"/app/ai/pending/{clean_pending_two}/confirm", {"record_id": clean_c})
+            if status != 303:
+                raise AssertionError(f"clean observe finish failed: {status} {body[:200]}")
+            runs["observe_clean"] = location.rsplit("/", 1)[-1]
+            conflict_steps = [step["tool"] for step in store.get_run(runs["observe"])["output"]["steps"]]
+            clean_steps = [step["tool"] for step in store.get_run(runs["observe_clean"])["output"]["steps"]]
+            if conflict_steps != ["list_conflicts", "fact_detail", "finish"]:
+                raise AssertionError(f"unexpected conflict branch: {conflict_steps}")
+            if clean_steps != ["list_conflicts", "finish"]:
+                raise AssertionError(f"unexpected clean branch: {clean_steps}")
+
             capture(page, base, "/app/ai", "11-ai-audit-1280.png", out, 1280, manifest)
             capture(page, base, f"/app/ai/runs/{runs['observe']}", "12-observe-run-1280.png", out, 1280, manifest)
             capture(page, base, f"/app/ai/runs/{runs['judge']}", "13-judge-run-1280.png", out, 1280, manifest)
@@ -308,9 +344,15 @@ def main() -> None:
             "version": __version__,
             "record_id": conflict_b,
             "active_record_id": active_a,
+            "clean_record_id": clean_c,
+            "multi_conflict_ids": store.get(conflict_b)["result"]["conflict_ids"],
             "keyboard_record_id": keyboard_run,
             "runs": runs,
             "recovery": recovery,
+            "observe_branches": {
+                "conflicts": {"tools": conflict_steps, "run_id": runs["observe"]},
+                "clean": {"tools": clean_steps, "run_id": runs["observe_clean"]},
+            },
             "files": manifest,
             "synthetic_model_sent": True,
             "synthetic_model_calls": SyntheticModel.calls,

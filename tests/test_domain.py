@@ -93,6 +93,42 @@ class MemoryGroveDomainTest(unittest.TestCase):
         self.assertEqual(context["expired"], 1)
         self.assertEqual(context["superseded"], 1)
 
+    def test_keeps_all_unresolved_conflicts_when_creating_with_target(self):
+        a = record(rid="a1234567890", subject="a", fact="1")
+        b = record(rid="b1234567890", subject="a", fact="2")
+        c = record(rid="c1234567890", subject="a", fact="3")
+        all_three = domain.create({"subject": "a", "fact": "4", "source": "s"}, existing=[a, b, c])
+        self.assertEqual(all_three["status"], "conflict")
+        self.assertEqual(all_three["conflict_ids"], ["a1234567890", "b1234567890", "c1234567890"])
+        replaced_one = domain.create(
+            {"subject": "a", "fact": "4", "source": "s", "supersedes_id": "a1234567890"},
+            existing=[a, b, c],
+        )
+        self.assertEqual(replaced_one["status"], "conflict")
+        self.assertEqual(replaced_one["conflict_ids"], ["b1234567890", "c1234567890"])
+        self.assertNotEqual(replaced_one["conflict_with"], "")
+
+    def test_act_keeps_remaining_conflicts_and_requires_target(self):
+        current = {
+            "id": "n1234567890",
+            "result": domain.create(
+                {"subject": "a", "fact": "4", "source": "s"},
+                existing=[record(rid="a1234567890", subject="a", fact="1"), record(rid="b1234567890", subject="a", fact="2")],
+            ),
+        }
+        with self.assertRaisesRegex(ValueError, "多个冲突对象"):
+            domain.act(current, "resolve", {"choice": "keep_new"})
+        result = domain.act(current, "resolve", {"choice": "keep_new", "target_id": "a1234567890"})
+        self.assertEqual(result["status"], "conflict")
+        self.assertEqual(result["conflict_ids"], ["b1234567890"])
+
+    def test_expired_and_superseded_records_do_not_create_conflicts(self):
+        expired = record(rid="a1234567890", subject="a", fact="1", status="expired", valid_until="2000-01-01")
+        superseded = record(rid="b1234567890", subject="a", fact="2", status="superseded")
+        result = domain.create({"subject": "a", "fact": "3", "source": "s"}, existing=[expired, superseded])
+        self.assertEqual(result["status"], "active")
+        self.assertEqual(result["conflict_ids"], [])
+
     def test_local_judge_generate_and_explain(self):
         records = [record(rid="a1234567890", subject="a"), record(rid="b1234567890", subject="a", fact="2", status="conflict")]
         judge = domain.local_output("judge", records[0], records)

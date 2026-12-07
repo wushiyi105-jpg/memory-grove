@@ -4,14 +4,15 @@ Version 1 is the bootstrap ``records`` table. Version 2 adds AI runs,
 confirmation requests, settings and record update timestamps. Version 3 adds
 record versions, stepwise observation history and claim fencing. Version 4 adds
 persistent links between an observation step, its next pending request and its
-final run. Old rows are kept and upgraded in place.
+final run. Version 5 binds a pending confirmation to the whole memory-set
+digest, not only the primary record. Old rows are kept and upgraded in place.
 """
 from __future__ import annotations
 
 import sqlite3
 from datetime import datetime, timezone
 
-LATEST = 4
+LATEST = 5
 
 BASE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS records (
@@ -88,6 +89,12 @@ VERSION4_COLUMNS = {
     ),
 }
 
+VERSION5_COLUMNS = {
+    "ai_pending": (
+        ("context_digest", "TEXT NOT NULL DEFAULT ''"),
+    ),
+}
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -137,6 +144,11 @@ def migrate(conn: sqlite3.Connection) -> int:
                 _ensure_column(conn, table, column, definition)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_ai_pending_next ON ai_pending(next_pending_id)")
         _record(conn, 4)
+    if 5 not in applied:
+        for table, columns in VERSION5_COLUMNS.items():
+            for column, definition in columns:
+                _ensure_column(conn, table, column, definition)
+        _record(conn, 5)
     return LATEST
 
 

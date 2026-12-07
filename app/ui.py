@@ -349,19 +349,27 @@ def _format_output(output: dict[str, Any]) -> str:
 def detail_page(item: dict[str, Any], runs: list[dict[str, Any]], pending: dict[str, Any] | None, message: str = "", error: str = "") -> str:
     result = item.get("result", {})
     status = str(result.get("status", ""))
+    conflict_ids = [str(value) for value in (result.get("conflict_ids") or []) if str(value)]
+    if not conflict_ids and result.get("conflict_with"):
+        conflict_ids = [str(result.get("conflict_with"))]
     run_rows = "".join(
         f'<li><a href="/app/ai/runs/{e(run["id"])}">{e(run["capability"])}</a> · {e(run["provider"])} · {e(run["created_at"])}</li>'
         for run in runs[:8]
     ) or "<li class='muted'>还没有 AI 运行。</li>"
     resolve = ""
     if status == "conflict":
+        targets = "".join(
+            f'<option value="{e(fid)}">替代 {e(fid)}</option>'
+            for fid in conflict_ids
+        )
         resolve = f"""
 <div class="panel" style="margin-top:16px">
   <h3>处理这条冲突</h3>
-  <p class="muted">冲突对象：<span class="mono">{e(result.get('conflict_with', ''))}</span>。处理后旧事实会进入替代链。</p>
+  <p class="muted">待处理对象：{len(conflict_ids)} 条。保留新事实时会替代所选的一条；若还有其它不同事实，本条会继续保持冲突，直到逐条处理。</p>
   <form method="post" action="/app/memories/{e(item['id'])}/resolve">
+    <label>要替代的旧事实<select name="target_id">{targets}</select></label>
     <label>处理方式<select name="choice">
-      <option value="keep_new">保留新事实，替代旧事实</option>
+      <option value="keep_new">保留新事实，替代所选旧事实</option>
       <option value="keep_old">保留旧事实，把这条标为已替代</option>
       <option value="retract">撤回这条新事实</option>
     </select></label>
@@ -371,7 +379,11 @@ def detail_page(item: dict[str, Any], runs: list[dict[str, Any]], pending: dict[
     pending_html = ""
     if pending:
         pending_html = f'<div class="notice">有一个待确认请求：<a href="/app/ai/pending/{e(pending["id"])}">去确认</a>（{e(pending["status"])}）</div>'
-    conflict_link = f' · 与 <a href="/app/memories/{e(result.get("conflict_with"))}">{e(result.get("conflict_with"))}</a> 冲突' if result.get("conflict_with") else ""
+    conflict_link = ""
+    if conflict_ids:
+        conflict_link = " · 与 " + "、".join(
+            f'<a href="/app/memories/{e(fid)}">{e(fid)}</a>' for fid in conflict_ids
+        ) + " 冲突"
     body = f"""
 <p class="meta"><a href="/app/memories">记忆</a> / <span class="mono">{e(item['id'])}</span></p>
 <div class="section-head">

@@ -17,6 +17,23 @@ class SqliteMemoryStore:
     def save(self, kind: str, payload: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
         return self._store.save(kind, payload, result)
 
+    def create_memory(
+        self,
+        form: dict[str, Any],
+        *,
+        expected_target_version: int | None = None,
+    ) -> dict[str, Any]:
+        return self._store.create_memory(form, expected_target_version=expected_target_version)
+
+    def resolve_memory(
+        self,
+        rid: str,
+        form: dict[str, Any],
+        *,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
+        return self._store.resolve_memory(rid, form, expected_version=expected_version)
+
     def get(self, rid: str) -> dict[str, Any] | None:
         return self._store.get(rid)
 

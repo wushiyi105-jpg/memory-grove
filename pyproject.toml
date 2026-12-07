@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "memory-grove"
-version = "0.2.0"
+version = "0.2.1"
 description = "带来源、有效期与冲突修订的长期记忆工作台"
 requires-python = ">=3.10"
 dependencies = ["cryptography>=42"]

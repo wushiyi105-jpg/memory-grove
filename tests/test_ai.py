@@ -194,7 +194,7 @@ class MemoryGroveAITest(unittest.TestCase):
 
     def test_context_preview_observation_and_claim_share_full_501_record_scope(self):
         self.configure_byok()
-        self.seed_filler(499, "边界填充")
+        self.seed_filler(498, "边界填充")  # setUp already inserted one memory
         old = self.store.create_memory({"subject": "边界客户", "fact": "旧事实", "source": "旧来源"})
         target = self.store.create_memory({"subject": "边界客户", "fact": "新事实", "source": "新来源"})
         self.assertEqual(len(self.store.context_records()), 501)

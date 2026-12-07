@@ -135,9 +135,9 @@ class MemoryGroveAITest(unittest.TestCase):
 
     def test_observe_branches_follow_actual_tool_results(self):
         self.configure_byok()
-        old = self.store.create_memory({"subject": "客户A", "fact": "偏好电话", "source": "旧纪要"})
-        conflict = self.store.create_memory({"subject": "客户A", "fact": "偏好邮件", "source": "新纪要"})
-        clean = self.store.create_memory({"subject": "客户B", "fact": "偏好邮件", "source": "新纪要"})
+        old = self.store.create_memory({"subject": "分支客户A", "fact": "偏好电话", "source": "旧纪要"})
+        conflict = self.store.create_memory({"subject": "分支客户A", "fact": "偏好邮件", "source": "新纪要"})
+        clean = self.store.create_memory({"subject": "分支客户B", "fact": "偏好邮件", "source": "新纪要"})
         conflict_gateway = BranchingGateway()
         conflict_run = self._run_observe(conflict, conflict_gateway)
         clean_gateway = BranchingGateway()
@@ -153,7 +153,7 @@ class MemoryGroveAITest(unittest.TestCase):
         conflict_third = json.loads(conflict_gateway.calls[2]["messages"][1]["content"])
         clean_second = json.loads(clean_gateway.calls[1]["messages"][1]["content"])
         self.assertEqual(conflict_second["history"][-1]["tool"], "list_conflicts")
-        self.assertEqual(conflict_second["history"][-1]["result"]["count"], 1)
+        self.assertEqual(conflict_second["history"][-1]["result"]["count"], 2)
         self.assertEqual(conflict_third["history"][-1]["tool"], "fact_detail")
         self.assertEqual(clean_second["history"][-1]["result"]["count"], 0)
 

@@ -855,8 +855,9 @@ class Store:
     def run_counts(self) -> dict[str, int]:
         with self._db() as conn:
             rows = conn.execute("SELECT provider, COUNT(*) AS count FROM ai_runs GROUP BY provider").fetchall()
-        data = {row["provider"]: int(row["count"]) for row in rows}
-        data["total"] = sum(data.values())
+        data = {"local": 0, "byok": 0}
+        data.update({row["provider"]: int(row["count"]) for row in rows})
+        data["total"] = sum(value for key, value in data.items() if key != "total")
         return data
 
 

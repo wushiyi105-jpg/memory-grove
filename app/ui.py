@@ -459,7 +459,7 @@ def pending_page(pending: dict[str, Any], record: dict[str, Any], error: str = "
 <div class="grid two">
   <div class="panel">
     <h3>请求摘要</h3>
-    <p class="meta">能力：{e(pending['capability'])} · 状态：{e(status)} · 第 {e(pending.get('step', 0)) + 1} 步</p>
+    <p class="meta">能力：{e(pending['capability'])} · 状态：{e(status)} · 第 {e(int(pending.get('step', 0)) + 1)} 步</p>
     <p class="meta">目的地：{e(request.get('endpoint', ''))}</p>
     <p class="meta">模型：{e(request.get('model', ''))} · 输出上限：{e(request.get('max_tokens', ''))} tokens</p>
     <p class="meta">记录版本：{e(pending.get('record_version', 0))} · 创建：{e(pending['created_at'])}</p>

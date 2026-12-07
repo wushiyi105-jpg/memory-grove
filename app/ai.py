@@ -158,7 +158,7 @@ def parse_output(capability: str, text: str) -> dict[str, Any]:
     if capability == "observe":
         action = str(value.get("action", ""))
         if action not in {tool["name"] for tool in domain.TOOL_SPECS}:
-            raise AIError(f"observe.action 不是已登记工具：{action}")
+            raise AIError(f"observe.action 未登记工具：{action}")
         args = value.get("args") or {}
         if not isinstance(args, dict):
             raise AIError("observe.args 必须是对象")

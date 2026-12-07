@@ -106,13 +106,14 @@ h3 {{ font-size: 18px; margin: 0 0 8px; font-weight: 600; }}
 .btn.small {{ padding: 6px 10px; font-size: 12px; }}
 .panel {{
   background: rgba(255, 253, 247, .8); border: 1px solid var(--line); border-radius: 18px;
-  padding: 22px; box-shadow: var(--shadow);
+  padding: 22px; box-shadow: var(--shadow); min-width: 0; overflow-wrap: anywhere;
 }}
 .hero-card {{ background: #24352c; color: #e9efe3; border-color: #24352c; }}
 .hero-card .muted {{ color: #b9c8ba; }}
 .muted {{ color: var(--muted); }}
 .mono {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }}
 .grid {{ display: grid; gap: 16px; }}
+.grid > * {{ min-width: 0; }}
 .grid.two {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
 .grid.three {{ grid-template-columns: repeat(3, minmax(0, 1fr)); }}
 .stats {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 26px 0 8px; }}
@@ -155,6 +156,7 @@ summary {{ cursor: pointer; font: 13px/1.5 ui-sans-serif, system-ui, sans-serif;
 pre {{
   overflow: auto; background: #26312a; color: #e9efe3; border-radius: 12px; padding: 14px;
   font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  max-width: 100%;
 }}
 .timeline {{ list-style: none; padding: 0; margin: 0; }}
 .timeline li {{ border-left: 2px solid #b9cbb9; margin-left: 6px; padding: 0 0 16px 18px; position: relative; }}

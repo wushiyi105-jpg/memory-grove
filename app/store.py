@@ -248,6 +248,11 @@ class Store:
                 raise ValueError("记忆在提交前发生变化，请刷新后重试")
             if current["result"].get("status") != "conflict":
                 raise ValueError("这条记忆当前不在冲突状态")
+            domain.assert_model_review_current(
+                current["result"],
+                record_version=int(current["version"]),
+                context_digest=domain.context_digest(records),
+            )
             choice = str(form.get("choice", "")).strip() or str(form.get("note", "")).strip() or "keep_new"
             result = domain.act(current, "resolve", form)
             target_id = str(result.get("resolution", {}).get("target_id", "") or "")
@@ -307,6 +312,78 @@ class Store:
             )
             if cursor.rowcount != 1:
                 raise ValueError("记忆在提交前发生变化，请刷新后重试")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        updated = self.get(rid)
+        if not updated:
+            raise ValueError("记忆不存在")
+        return updated
+
+    def model_review_status(self, rid: str) -> tuple[bool, str]:
+        from . import domain
+
+        item = self.get(rid)
+        if not item:
+            raise ValueError("记忆不存在")
+        return domain.model_review_status(
+            item["result"],
+            record_version=int(item["version"]),
+            context_digest=domain.context_digest(self.context_records()),
+        )
+
+    def adopt_model_run(self, rid: str, run_id: str, *, expected_version: int) -> dict[str, Any]:
+        """Atomically adopt a validated BYOK review pack into the record."""
+        from . import domain
+
+        conn = self._conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM records WHERE id = ? AND kind = ?", (rid, domain.KIND)).fetchone()
+            if not row:
+                raise ValueError("记忆不存在")
+            item = _public(row)
+            if int(item["version"]) != int(expected_version):
+                raise ValueError("记忆在提交前发生变化，请刷新后重试")
+            run_row = conn.execute("SELECT * FROM ai_runs WHERE id = ?", (run_id,)).fetchone()
+            if not run_row:
+                raise ValueError("AI 运行不存在")
+            run = dict(run_row)
+            if run["record_id"] != rid:
+                raise ValueError("AI 运行不属于这条记忆")
+            if run["provider"] != "byok":
+                raise ValueError("本地规则运行不能作为正式模型复核")
+            capability = run["capability"]
+            if capability not in domain.MODEL_REVIEW_CAPABILITIES:
+                raise ValueError("未知模型复核能力")
+            run_input = json.loads(run["input"])
+            run_output = json.loads(run["output"])
+            pack = item["result"].get("model_review") if isinstance(item["result"].get("model_review"), dict) else {}
+            entries = pack.get("entries") if isinstance(pack.get("entries"), dict) else {}
+            existing = entries.get(capability) if isinstance(entries.get(capability), dict) else {}
+            if existing.get("run_id") == run_id:
+                return item
+            if int(run_input.get("record_version", -1)) != int(item["version"]):
+                raise ValueError("模型复核基于旧版记忆，请重新运行")
+            current_context_digest = domain.context_digest(self._records_in_conn(conn))
+            if not run_input.get("context_digest") or run_input.get("context_digest") != current_context_digest:
+                raise ValueError("记忆集已变化，模型复核不能采纳")
+            result = domain.adopt_model_output(
+                item["result"],
+                capability,
+                run_output,
+                run_id=run_id,
+                model=str(run["model"]),
+                created_at=str(run["created_at"]),
+                expected_version=int(item["version"]),
+                bound_version=int(item["version"]) + 1,
+                context_digest=current_context_digest,
+                valid_ids=[str(entry["id"]) for entry in self._records_in_conn(conn)],
+            )
+            self._write_record_result(conn, rid, result, expected_version=int(item["version"]))
             conn.commit()
         except Exception:
             conn.rollback()

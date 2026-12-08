@@ -93,17 +93,16 @@ class MemoryGroveAITest(unittest.TestCase):
             payload = {"subject": f"{prefix}{index}", "fact": f"事实{index}", "source": "填充来源"}
             self.store.save(domain.KIND, payload, domain.create(payload))
 
-    def test_local_judge_creates_run_without_pending(self):
-        outcome = ai.preview(self.store, self.item, "judge")
-        self.assertEqual(outcome["kind"], "run")
-        self.assertEqual(outcome["run"]["output"]["verdict"], "usable")
+    def test_local_preview_fails_without_fake_run(self):
+        with self.assertRaisesRegex(ai.AIError, "模型未配置"):
+            ai.preview(self.store, self.item, "judge")
+        self.assertEqual(self.store.run_counts()["total"], 0)
         self.assertFalse(self.store.list_pending(self.item["id"]))
 
-    def test_local_observe_has_three_steps_for_clean_memory(self):
-        outcome = ai.preview(self.store, self.item, "observe")
-        self.assertEqual(outcome["kind"], "run")
-        self.assertEqual([step["tool"] for step in outcome["run"]["output"]["steps"]], ["list_conflicts", "source_policy", "finish"])
-        self.assertEqual(outcome["run"]["output"]["branch"], "clean")
+    def test_local_observe_also_fails_without_fake_run(self):
+        with self.assertRaisesRegex(ai.AIError, "模型未配置"):
+            ai.preview(self.store, self.item, "observe")
+        self.assertEqual(self.store.run_counts()["total"], 0)
 
     def test_byok_preview_creates_pending_without_network(self):
         self.configure_byok()
@@ -121,6 +120,41 @@ class MemoryGroveAITest(unittest.TestCase):
         self.assertEqual(outcome["run"]["output"]["verdict"], "usable")
         self.assertEqual(fake.calls[0]["api_key"], "sk-test-secret")
         self.assertEqual(self.store.run_counts(), {"local": 0, "byok": 1, "total": 1})
+
+    def test_adopted_byok_judge_becomes_formal_review(self):
+        self.configure_byok()
+        pending = ai.preview(self.store, self.item, "judge")["pending"]
+        fake = FakeGateway(['{"verdict":"usable","risk":"low","confidence":0.9,"findings":[],"missing":[],"next_action":"继续"}'])
+        run = ai.confirm(self.store, pending["id"], self.item, gateway=fake)["run"]
+        updated = self.store.adopt_model_run(self.item["id"], run["id"], expected_version=self.item["version"])
+        pack = updated["result"]["model_review"]
+        self.assertEqual(pack["bound_version"], updated["version"])
+        self.assertEqual(pack["entries"]["judge"]["run_id"], run["id"])
+        self.assertEqual(updated["result"]["review_state"], "model_reviewed")
+
+    def test_adoption_rejects_legacy_local_run_and_stale_run(self):
+        local_run = self.store.save_run(
+            self.item["id"],
+            "judge",
+            {},
+            {"verdict": "usable", "risk": "low", "findings": [], "next_action": "继续"},
+            provider="local",
+            model="local",
+        )
+        with self.assertRaisesRegex(ValueError, "本地规则"):
+            self.store.adopt_model_run(self.item["id"], local_run["id"], expected_version=self.item["version"])
+
+        self.configure_byok()
+        pending = ai.preview(self.store, self.item, "judge")["pending"]
+        run = ai.confirm(
+            self.store,
+            pending["id"],
+            self.item,
+            gateway=FakeGateway(['{"verdict":"usable","risk":"low","confidence":0.9,"findings":[],"missing":[],"next_action":"继续"}']),
+        )["run"]
+        self.store.create_memory({"subject": "客户Z", "fact": "新事实", "source": "新来源"})
+        with self.assertRaisesRegex(ValueError, "旧版|不能采纳"):
+            self.store.adopt_model_run(self.item["id"], run["id"], expected_version=self.item["version"])
 
     def test_observe_chain_uses_tool_results_and_atomic_next_pending(self):
         old_payload = {"subject": "客户A", "fact": "偏好电话", "source": "旧纪要"}
@@ -261,6 +295,12 @@ class MemoryGroveAITest(unittest.TestCase):
             ai.parse_output("observe", '{"action":"delete_all","args":{}}')
         with self.assertRaisesRegex(ai.AIError, "JSON"):
             ai.parse_output("judge", "not json")
+
+    def test_parse_output_rejects_empty_formal_outputs(self):
+        with self.assertRaisesRegex(ai.AIError, "不能为空"):
+            ai.parse_output("generate", '{"title":"t","body":"b","suggestions":[]}')
+        with self.assertRaisesRegex(ai.AIError, "缺少标题或正文"):
+            ai.parse_output("explain", '{"title":"","body":""}')
 
     def test_preview_requires_memory_kind(self):
         with self.assertRaisesRegex(ValueError, "记忆不存在"):

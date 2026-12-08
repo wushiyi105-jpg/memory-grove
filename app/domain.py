@@ -8,7 +8,7 @@ from typing import Any
 
 TITLE = "Memory Grove"
 TAGLINE = "给长期记忆加来源、有效期和冲突修订，避免旧事实悄悄覆盖新事实。"
-VERSION = "0.2.2"
+VERSION = "0.2.3"
 KIND = "memory_fact"
 
 STATUS_LABEL = {
@@ -24,6 +24,8 @@ CAPABILITIES = [
     {"key": "generate", "label": "生成", "hint": "生成可编辑的修订与清理方案"},
     {"key": "observe", "label": "观察", "hint": "按工具结果逐步检查冲突与来源"},
 ]
+MODEL_REVIEW_CAPABILITIES = ("judge", "explain", "generate", "observe")
+REQUIRED_REVIEW_CAPABILITIES = ("judge", "generate")
 
 FIELDS = [
     {
@@ -419,90 +421,125 @@ def memory_context(records: list[dict[str, Any]], subject: str | None = None) ->
     }
 
 
-def local_output(capability: str, item: dict[str, Any], records: list[dict[str, Any]]) -> dict[str, Any]:
-    context = memory_context(records)
+def substantive_model_output(
+    capability: str,
+    output: dict[str, Any],
+    valid_ids: list[str] | None = None,
+) -> bool:
+    """Return whether a model output is substantial enough to become formal review.
+
+    A syntactically valid but empty answer must never unlock the conflict gate.
+    """
+    if not isinstance(output, dict):
+        return False
     if capability == "judge":
-        if context["conflicts"] >= 3:
-            verdict, risk = "blocked", "high"
-        elif context["conflicts"] or context["expired"]:
-            verdict, risk = "needs_tuning", "medium"
-        else:
-            verdict, risk = "usable", "low"
-        findings = [
-            {"qid": entry["id"], "finding": f"{entry['subject']} 与 {'、'.join(entry['conflict_ids'])} 冲突"}
-            for entry in context["conflict_items"][:5]
-        ] + [
-            {"qid": entry["id"], "finding": f"{entry['subject']} 已过期"}
-            for entry in context["expired_items"][:5]
-        ]
-        return {
-            "verdict": verdict,
-            "risk": risk,
-            "confidence": 0.8,
-            "findings": findings,
-            "missing": [],
-            "next_action": "先处理冲突并复核过期事实，再用同一主题重新写入带来源的新事实",
-        }
-    if capability == "explain":
-        citations = [entry["id"] for entry in context["conflict_items"][:5] + context["expired_items"][:5]]
-        body = (
-            f"当前共 {context['total']} 条记忆，其中 {context['active']} 条生效、"
-            f"{context['conflicts']} 条冲突、{context['expired']} 条过期。"
+        verdict = str(output.get("verdict", ""))
+        risk = str(output.get("risk", ""))
+        findings = output.get("findings") or []
+        return (
+            verdict in {"usable", "needs_tuning", "blocked"}
+            and risk in {"low", "medium", "high"}
+            and (bool(findings) or bool(str(output.get("next_action", "")).strip()))
         )
-        if context["conflict_items"]:
-            body += " 冲突来自 " + "、".join(entry["subject"] for entry in context["conflict_items"][:5]) + "，这些主题存在不同事实。"
-        if context["expired_items"]:
-            body += " 另有 " + "、".join(entry["subject"] for entry in context["expired_items"][:5]) + " 已超过有效期。"
-        if not citations:
-            body += " 当前没有冲突或过期记忆，但仍需核对来源是否可追溯。"
-        return {
-            "title": "记忆集为什么呈现这个状态",
-            "body": body,
-            "citations": citations,
-            "uncertainties": ["来源是文本描述，未做外部系统验真", "有效期依赖写入者填写，未自动刷新外部事实"],
-        }
+    if capability == "explain":
+        return bool(str(output.get("title", "")).strip()) and bool(str(output.get("body", "")).strip())
     if capability == "generate":
-        suggestions = []
-        for entry in context["conflict_items"]:
-            suggestions.append({"qid": entry["id"], "suggestion": f"核对 {entry['subject']} 的新旧来源；若新来源可信，保留新事实并逐条替代 {'、'.join(entry['conflict_ids'])}"})
-        for entry in context["expired_items"]:
-            suggestions.append({"qid": entry["id"], "suggestion": f"将 {entry['subject']} 标记为过期，补充新来源后再写入"})
-        if not suggestions:
-            suggestions.append({"qid": "*", "suggestion": "当前无冲突或过期；继续为高风险主题补充来源和有效期"})
-        lines = [f"# {context['subjects'][0] if context['subjects'] else 'Memory Grove'} 修订方案", ""]
+        suggestions = output.get("suggestions") or []
+        if not isinstance(suggestions, list) or not suggestions:
+            return False
+        if not str(output.get("title", "")).strip() or not str(output.get("body", "")).strip():
+            return False
+        ids = {str(value) for value in (valid_ids or [])}
         for suggestion in suggestions:
-            lines.append(f"- [{suggestion['qid']}] {suggestion['suggestion']}")
-        return {"title": "下一轮记忆修订方案", "body": "\n".join(lines), "suggestions": suggestions, "editable": True}
-    raise ValueError("未知模型能力")
+            if not isinstance(suggestion, dict):
+                return False
+            qid = str(suggestion.get("qid", ""))
+            if qid != "*" and qid not in ids:
+                return False
+            if not str(suggestion.get("suggestion", "")).strip():
+                return False
+        return True
+    if capability == "observe":
+        steps = output.get("steps") or []
+        if not isinstance(steps, list) or not steps:
+            return False
+        if not str(output.get("summary", "")).strip():
+            return False
+        return all(
+            isinstance(step, dict)
+            and bool(str(step.get("tool", "")).strip())
+            and isinstance(step.get("result"), dict)
+            for step in steps
+        )
+    return False
 
 
-def _local_observe(records: list[dict[str, Any]], subject: str | None = None) -> dict[str, Any]:
-    context = memory_context(records, subject)
-    steps: list[dict[str, Any]] = []
-    first = run_tool(records, "list_conflicts", subject=subject)
-    steps.append({"tool": "list_conflicts", "args": {}, "result": first, "reason": "先确认冲突数量"})
-    if first["count"]:
-        fact_id = first["conflicts"][0]["id"]
-        detail = run_tool(records, "fact_detail", {"id": fact_id}, subject=subject)
-        steps.append({"tool": "fact_detail", "args": {"id": fact_id}, "result": detail, "reason": "读取首个冲突的事实与来源"})
-        branch = "conflicts"
-    else:
-        branch = "clean"
-    policy = run_tool(records, "source_policy", subject=subject)
-    steps.append({"tool": "source_policy", "args": {}, "result": policy, "reason": "核对来源与有效期规则"})
-    finish = run_tool(records, "finish", subject=subject)
-    steps.append({"tool": "finish", "args": {}, "result": finish, "reason": "已获得足够信息，结束观察"})
-    return {
-        "title": "观察结论",
-        "branch": branch,
-        "summary": f"{context['total']} 条记忆，{context['conflicts']} 条冲突，{context['expired']} 条过期。",
-        "steps": steps,
-        "status": "needs_attention" if context["conflicts"] or context["expired"] else "healthy",
+def adopt_model_output(
+    result: dict[str, Any],
+    capability: str,
+    output: dict[str, Any],
+    *,
+    run_id: str,
+    model: str,
+    created_at: str,
+    expected_version: int,
+    bound_version: int,
+    context_digest: str,
+    valid_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Add a validated model review to the record's formal review pack."""
+    if capability not in MODEL_REVIEW_CAPABILITIES:
+        raise ValueError("未知模型复核能力")
+    if not substantive_model_output(capability, output, valid_ids=valid_ids):
+        raise ValueError("模型输出缺少实质内容，不能写入正式复核")
+    result = dict(result)
+    previous = result.get("model_review") if isinstance(result.get("model_review"), dict) else {}
+    entries = dict(previous.get("entries") or {}) if int(previous.get("bound_version", -1)) == int(expected_version) else {}
+    entries[capability] = {
+        "run_id": run_id,
+        "model": model,
+        "created_at": created_at,
+        "output": output,
     }
+    result["model_review"] = {
+        "bound_version": int(bound_version),
+        "context_digest": context_digest,
+        "updated_at": created_at,
+        "entries": entries,
+    }
+    result["review_state"] = "model_reviewed"
+    return result
 
 
-def local_observe(records: list[dict[str, Any]], subject: str | None = None) -> dict[str, Any]:
-    return _local_observe(records, subject)
+def assert_model_review_current(
+    result: dict[str, Any],
+    *,
+    record_version: int,
+    context_digest: str,
+) -> None:
+    """Hard gate: a conflict action needs a current, adopted model review pack."""
+    pack = result.get("model_review") if isinstance(result.get("model_review"), dict) else {}
+    entries = pack.get("entries") if isinstance(pack.get("entries"), dict) else {}
+    missing = [key for key in REQUIRED_REVIEW_CAPABILITIES if key not in entries]
+    if missing:
+        raise ValueError("提交冲突处理前须先采纳判断与生成的模型复核")
+    if int(pack.get("bound_version", -1)) != int(record_version):
+        raise ValueError("模型复核基于旧版本，请重新运行并采纳")
+    if not pack.get("context_digest") or pack.get("context_digest") != context_digest:
+        raise ValueError("记忆集已变化，模型复核失效，请重新运行并采纳")
+
+
+def model_review_status(
+    result: dict[str, Any],
+    *,
+    record_version: int,
+    context_digest: str,
+) -> tuple[bool, str]:
+    try:
+        assert_model_review_current(result, record_version=record_version, context_digest=context_digest)
+    except ValueError as exc:
+        return False, str(exc)
+    return True, ""
 
 
 TOOL_SPECS = [

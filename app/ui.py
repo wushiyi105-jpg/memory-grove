@@ -212,7 +212,7 @@ def landing() -> str:
 <section class="grid three">
   <div class="card"><h3>来源可回指</h3><p class="muted">没有来源的事实不进入生效状态，冲突项能回到具体记忆 ID。</p></div>
   <div class="card"><h3>冲突可修订</h3><p class="muted">同主题出现不同事实时标为冲突，由人选择保留新事实、保留旧事实或撤回。</p></div>
-  <div class="card"><h3>外发可确认</h3><p class="muted">四项 AI 能力支持本地规则；切到 BYOK 后，模型请求先预览，再逐次确认。</p></div>
+  <div class="card"><h3>外发可确认</h3><p class="muted">四项 AI 能力由 BYOK 模型完成；请求先预览，再逐次确认，输出须显式采纳才进入正式复核。</p></div>
 </section>
 """
     return layout("把记忆种成有来源的花园", body, "/app")
@@ -244,7 +244,7 @@ def workbench(items: list[dict[str, Any]], stats: dict[str, int], run_counts: di
   <div class="panel">
     <div class="eyebrow">AI 调用</div>
     <p><strong>{run_counts.get('total', 0)}</strong> 次运行 · local {run_counts.get('local', 0)} · BYOK {run_counts.get('byok', 0)}</p>
-    <p class="muted">当前先展示本地规则结果。BYOK 请求需要在确认页逐次放行。</p>
+    <p class="muted">核心判断由已配置的 BYOK 模型完成；请求在确认页逐次放行，采纳后才进入正式复核与冲突门禁。</p>
     <a href="/app/ai">查看 AI 记录 →</a>
   </div>
 </section>
@@ -259,8 +259,8 @@ def workbench(items: list[dict[str, Any]], stats: dict[str, int], run_counts: di
 <div class="section-head"><h2>从这里开始</h2></div>
 <div class="grid three">
   <div class="card"><h3>写入带来源的事实</h3><p class="muted">主题、事实、来源三项必填；有效期留空表示长期。</p><a href="/app/memories/new">新建 →</a></div>
-  <div class="card"><h3>处理一条冲突</h3><p class="muted">选择保留新事实、保留旧事实或撤回，旧记录进入替代链。</p><a href="/app/memories?status=conflict">筛选冲突 →</a></div>
-  <div class="card"><h3>用四项能力检查</h3><p class="muted">判断、解释、生成、观察都从同一份记忆上下文出发。</p><a href="/app/ai">AI 记录 →</a></div>
+  <div class="card"><h3>处理一条冲突</h3><p class="muted">先由模型判断并生成方案，采纳正式复核后，再由人选择保留新事实、保留旧事实或撤回。</p><a href="/app/memories?status=conflict">筛选冲突 →</a></div>
+  <div class="card"><h3>用四项能力检查</h3><p class="muted">判断、解释、生成、观察都从同一份记忆上下文出发；BYOK 输出逐次确认，采纳后进入正式记录。</p><a href="/app/ai">AI 记录 →</a></div>
 </div>
 """
     return layout("工作台", body, "/app", message, error)
@@ -346,14 +346,51 @@ def _format_output(output: dict[str, Any]) -> str:
     return "".join(parts)
 
 
-def detail_page(item: dict[str, Any], runs: list[dict[str, Any]], pending: dict[str, Any] | None, message: str = "", error: str = "") -> str:
+def _run_adopted(result: dict[str, Any], run: dict[str, Any]) -> bool:
+    review = result.get("model_review") if isinstance(result.get("model_review"), dict) else {}
+    entries = review.get("entries") if isinstance(review.get("entries"), dict) else {}
+    entry = entries.get(run.get("capability")) if isinstance(entries.get(run.get("capability")), dict) else {}
+    return entry.get("run_id") == run.get("id")
+
+
+def _review_pack(item: dict[str, Any], ready: bool, reason: str) -> str:
+    pack = item.get("result", {}).get("model_review") if isinstance(item.get("result", {}).get("model_review"), dict) else {}
+    entries = pack.get("entries") if isinstance(pack.get("entries"), dict) else {}
+    if not entries:
+        return '<div class="notice">尚无正式模型复核。判断与生成必须由 BYOK 模型运行、逐次确认并采纳后，才能提交冲突处理。</div>'
+    state = "当前有效" if ready else f"当前不可用：{reason}"
+    cards = []
+    for capability in domain.MODEL_REVIEW_CAPABILITIES:
+        entry = entries.get(capability)
+        if not isinstance(entry, dict):
+            continue
+        cards.append(
+            f'<div class="panel"><h3>{e(capability)}</h3>'
+            f'<p class="meta">模型 {e(entry.get("model", ""))} · run <span class="mono">{e(entry.get("run_id", ""))}</span> · {e(entry.get("created_at", ""))}</p>'
+            f'{_format_output(entry.get("output", {}))}</div>'
+        )
+    return (
+        f'<div class="notice">正式模型复核：{e(state)} · 绑定版本 {e(pack.get("bound_version", ""))}</div>'
+        + (f'<div class="grid two">{"".join(cards)}</div>' if cards else "")
+    )
+
+
+def detail_page(
+    item: dict[str, Any],
+    runs: list[dict[str, Any]],
+    pending: dict[str, Any] | None,
+    message: str = "",
+    error: str = "",
+    review_ready: bool = False,
+    review_reason: str = "",
+) -> str:
     result = item.get("result", {})
     status = str(result.get("status", ""))
     conflict_ids = [str(value) for value in (result.get("conflict_ids") or []) if str(value)]
     if not conflict_ids and result.get("conflict_with"):
         conflict_ids = [str(result.get("conflict_with"))]
     run_rows = "".join(
-        f'<li><a href="/app/ai/runs/{e(run["id"])}">{e(run["capability"])}</a> · {e(run["provider"])} · {e(run["created_at"])}</li>'
+        f'<li><a href="/app/ai/runs/{e(run["id"])}">{e(run["capability"])}</a> · {e(run["provider"])} · {e(run["created_at"])} · {e("已采纳" if _run_adopted(result, run) else "未采纳")}</li>'
         for run in runs[:8]
     ) or "<li class='muted'>还没有 AI 运行。</li>"
     resolve = ""
@@ -362,10 +399,11 @@ def detail_page(item: dict[str, Any], runs: list[dict[str, Any]], pending: dict[
             f'<option value="{e(fid)}">替代 {e(fid)}</option>'
             for fid in conflict_ids
         )
-        resolve = f"""
+        if review_ready:
+            resolve = f"""
 <div class="panel" style="margin-top:16px">
   <h3>处理这条冲突</h3>
-  <p class="muted">待处理对象：{len(conflict_ids)} 条。保留新事实时会替代所选的一条；若还有其它不同事实，本条会继续保持冲突，直到逐条处理。</p>
+  <p class="muted">待处理对象：{len(conflict_ids)} 条。保留新事实时会替代所选的一条；若还有其它不同事实，本条会继续保持冲突，直到逐条处理。提交时还会再次核对模型复核版本与记忆集摘要。</p>
   <form method="post" action="/app/memories/{e(item['id'])}/resolve">
     <label>要替代的旧事实<select name="target_id">{targets}</select></label>
     <label>处理方式<select name="choice">
@@ -376,6 +414,12 @@ def detail_page(item: dict[str, Any], runs: list[dict[str, Any]], pending: dict[
     <button class="btn" type="submit">提交处理</button>
   </form>
 </div>"""
+        else:
+            resolve = f"""
+<div class="panel" style="margin-top:16px">
+  <h3>处理这条冲突</h3>
+  <p class="alert">正式模型复核尚未满足：{e(review_reason)}。先运行判断与生成，确认后逐项采纳，再回来提交处理。</p>
+</div>"""
     pending_html = ""
     if pending:
         pending_html = f'<div class="notice">有一个待确认请求：<a href="/app/ai/pending/{e(pending["id"])}">去确认</a>（{e(pending["status"])}）</div>'
@@ -384,6 +428,7 @@ def detail_page(item: dict[str, Any], runs: list[dict[str, Any]], pending: dict[
         conflict_link = " · 与 " + "、".join(
             f'<a href="/app/memories/{e(fid)}">{e(fid)}</a>' for fid in conflict_ids
         ) + " 冲突"
+    review_html = _review_pack(item, review_ready, review_reason)
     body = f"""
 <p class="meta"><a href="/app/memories">记忆</a> / <span class="mono">{e(item['id'])}</span></p>
 <div class="section-head">
@@ -408,6 +453,7 @@ def detail_page(item: dict[str, Any], runs: list[dict[str, Any]], pending: dict[
     <p class="meta">替代链：{e(result.get('supersedes_id') or '无')} → 本条 {('→ ' + e(result.get('superseded_by'))) if result.get('superseded_by') else ''}</p>
   </div>
 </div>
+{review_html}
 {resolve}
 {pending_html}
 <div class="section-head"><h2>四项 AI 能力</h2></div>
@@ -432,7 +478,7 @@ def ai_page(runs: list[dict[str, Any]], counts: dict[str, int]) -> str:
     body = f"""
 <div class="section-head"><h1 style="font-size:42px;margin:0">AI 记录</h1><span class="muted">共 {counts.get('total', 0)} 次</span></div>
 <div class="grid three">
-  <div class="stat"><span class="n">{counts.get('local', 0)}</span><span class="l">本地规则</span></div>
+  <div class="stat"><span class="n">{counts.get('local', 0)}</span><span class="l">旧本地运行</span></div>
   <div class="stat"><span class="n">{counts.get('byok', 0)}</span><span class="l">BYOK 确认后</span></div>
   <div class="stat"><span class="n">{counts.get('total', 0)}</span><span class="l">总运行</span></div>
 </div>
@@ -441,8 +487,28 @@ def ai_page(runs: list[dict[str, Any]], counts: dict[str, int]) -> str:
     return layout("AI 记录", body, "/app/ai")
 
 
-def run_detail(run: dict[str, Any]) -> str:
+def run_detail(
+    run: dict[str, Any],
+    record: dict[str, Any] | None = None,
+    adopted: bool = False,
+    error: str = "",
+) -> str:
     output = run.get("output", {})
+    actions = ""
+    if run.get("provider") == "local":
+        actions = '<p class="alert">这是旧版本地规则运行，不能采纳为正式模型复核，也不参与冲突门禁。</p>'
+    elif adopted:
+        actions = '<p class="notice">该模型输出已采纳为正式复核；记录版本或记忆集一旦变化，需要重新运行并采纳。</p>'
+    elif record:
+        actions = f"""
+<form method="post" action="/app/ai/runs/{e(run['id'])}/adopt">
+  <input type="hidden" name="record_id" value="{e(record['id'])}">
+  <input type="hidden" name="record_version" value="{e(record.get('version', 0))}">
+  <button class="btn" type="submit">采纳为正式模型复核</button>
+</form>
+<p class="muted">采纳会再次核对该运行的记录版本、记忆集摘要、模型提供方与输出实质内容；任一项不符就拒绝。</p>"""
+    else:
+        actions = '<p class="alert">对应的记忆不存在，不能采纳。</p>'
     body = f"""
 <p class="meta"><a href="/app/ai">AI 记录</a> / <span class="mono">{e(run['id'])}</span></p>
 <div class="section-head"><div><span class="badge">{e(run['capability'])}</span><h1 style="font-size:36px;margin:8px 0 0">运行详情</h1></div><span class="muted">{e(run['provider'])} · {e(run['model'])}</span></div>
@@ -450,9 +516,10 @@ def run_detail(run: dict[str, Any]) -> str:
   <div class="panel"><h3>对象与成本</h3><p class="meta">记忆 <a href="/app/memories/{e(run['record_id'])}">{e(run['record_id'])}</a></p><p class="meta">延迟 {e(run['latency_ms'])} ms · 输入 {e(run['input_tokens'])} / 输出 {e(run['output_tokens'])} tokens</p><p class="meta">{e(run['created_at'])}</p></div>
   <div class="panel"><h3>输出</h3>{_format_output(output)}</div>
 </div>
+<div class="panel"><h3>正式复核采纳</h3>{actions}</div>
 <details><summary>请求输入与原始记录</summary><pre>{_json({'input': run.get('input', {}), 'output': output})}</pre></details>
 """
-    return layout("AI 运行", body, "/app/ai")
+    return layout("AI 运行", body, "/app/ai", error=error)
 
 
 def pending_page(pending: dict[str, Any], record: dict[str, Any], error: str = "") -> str:
@@ -494,11 +561,11 @@ def pending_page(pending: dict[str, Any], record: dict[str, Any], error: str = "
 def settings_page(settings: dict[str, Any], message: str = "", error: str = "") -> str:
     mode = settings.get("mode", "local")
     body = f"""
-<div class="section-head"><h1 style="font-size:42px;margin:0">模型设置</h1><span class="muted">默认本地规则，不上传任何内容</span></div>
+<div class="section-head"><h1 style="font-size:42px;margin:0">模型设置</h1><span class="muted">默认不上传；未配置时核心 AI 不可用</span></div>
 <div class="panel form-card">
   <form method="post" action="/app/settings/ai">
     <label>模式<select name="mode">
-      <option value="local"{" selected" if mode == "local" else ""}>local：本地规则，零外发</option>
+      <option value="local"{" selected" if mode == "local" else ""}>local：不启用模型，核心 AI 不可用，零外发</option>
       <option value="byok"{" selected" if mode == "byok" else ""}>byok：用户自己的 OpenAI 兼容端点</option>
     </select></label>
     <div class="form-row">
@@ -518,6 +585,7 @@ def settings_page(settings: dict[str, Any], message: str = "", error: str = "") 
   </form>
   <p class="meta" style="margin-top:14px">Key 状态：{e('已保存 · 指纹 ' + settings.get('api_key_fingerprint', '') if settings.get('api_key_saved') else '未保存')} · 配置代际 {e(settings.get('settings_generation', 0))}</p>
   <p class="muted">Key 使用 AES-GCM 加密，AAD 为 memory-grove/byok/v1；密钥来自 MEMORY_GROVE_SECRET_KEY 或数据目录下的密钥文件。</p>
+  <p class="alert">默认 local 不生成任何正式 AI 结果；四项能力会明确提示“模型未配置”。BYOK 输出必须确认并显式采纳，才能进入记录的正式复核和冲突处理门禁。</p>
 </div>
 """
     return layout("模型设置", body, "/app/settings/ai", message, error)
@@ -531,15 +599,15 @@ def help_page() -> str:
     <h3>怎么用</h3>
     <ol>
       <li>新建一条记忆：主题、事实、来源必填。</li>
-      <li>同主题不同事实会自动标为冲突；在详情里选择保留哪一条。</li>
+      <li>同主题不同事实会自动标为冲突；先运行并采纳判断与生成的模型复核，再选择保留哪一条。</li>
       <li>有效期过后记录标为过期，不再算当前事实。</li>
-      <li>四项 AI 能力从当前记忆集出发；BYOK 请求逐次确认。</li>
+      <li>四项 AI 能力从当前记忆集出发；BYOK 请求逐次确认，输出须显式采纳。</li>
     </ol>
   </div>
   <div class="panel">
     <h3>明确不做什么</h3>
     <ul>
-      <li>不自动把模型输出写成新事实。</li>
+      <li>不自动把模型输出写成新事实；正式复核只进入记录审核区，冲突处理仍由人确认。</li>
       <li>不验证外部来源的真实性，只记录来源文本。</li>
       <li>不做多用户身份认证或权限隔离。</li>
       <li>不做完整 WCAG 审计；只验证键盘主流程与响应式布局。</li>

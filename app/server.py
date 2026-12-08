@@ -5,7 +5,7 @@ import json
 import re
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 from . import ai, domain, ui
 from .store import Store
@@ -14,6 +14,16 @@ from .use_cases import MemoryUseCase
 STORE: Store | None = None
 USE_CASE: MemoryUseCase | None = None
 ID = r"([a-f0-9]{12})"
+
+
+def _location(path: str) -> str:
+    """Keep redirect headers ASCII-safe; Chinese messages are percent-encoded."""
+    base, _, query = path.partition("?")
+    if not query:
+        return path
+    params = parse_qs(query, keep_blank_values=True)
+    encoded = "&".join(f"{quote(str(key), safe='')}={quote(str(values[-1]), safe='')}" for key, values in params.items())
+    return f"{base}?{encoded}" if encoded else base
 
 
 def _json(data: object, code: int = 200) -> tuple[int, str, str]:
@@ -25,7 +35,7 @@ def _html(body: str, code: int = 200) -> tuple[int, str, str]:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "MemoryGrove/0.2.2"
+    server_version = "MemoryGrove/0.2.3"
 
     def _send(self, code: int, content_type: str, body: str, headers: dict[str, str] | None = None) -> None:
         data = body.encode("utf-8")
@@ -106,12 +116,24 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(*_html(ui.layout("未找到", ui.empty("记忆不存在", "返回列表重新选择一条记忆。")), 404))
             runs = store.list_runs(item["id"])
             pending = (store.list_pending(item["id"]) or [None])[0]
-            return self._send(*_html(ui.detail_page(item, runs, pending, query.get("msg", [""])[-1], query.get("err", [""])[-1])))
+            review_ready, review_reason = store.model_review_status(item["id"])
+            return self._send(*_html(ui.detail_page(
+                item,
+                runs,
+                pending,
+                query.get("msg", [""])[-1],
+                query.get("err", [""])[-1],
+                review_ready,
+                review_reason,
+            )))
         match = re.fullmatch(r"/app/memories/" + ID + r"/export", path)
         if match:
             item = self._record(match.group(1))
             if not item:
                 return self._send(*_json({"error": "not found"}, 404))
+            review_ready, review_reason = store.model_review_status(item["id"])
+            pack = item["result"].get("model_review") if isinstance(item["result"].get("model_review"), dict) else {}
+            entries = pack.get("entries") if isinstance(pack.get("entries"), dict) else {}
             data = {
                 "product": domain.TITLE,
                 "version": domain.VERSION,
@@ -125,6 +147,11 @@ class Handler(BaseHTTPRequestHandler):
                     "screen_reader_tested": False,
                     "wcag_full_audit": False,
                     "real_model_sent": False,
+                    "model_reviewed": review_ready,
+                    "model_review_status": review_reason,
+                    "model_review_capabilities": sorted(entries),
+                    "model_review_required_for_conflict": list(domain.REQUIRED_REVIEW_CAPABILITIES),
+                    "model_review_bound_version": pack.get("bound_version"),
                 },
             }
             return self._send(*_json(data))
@@ -135,7 +162,11 @@ class Handler(BaseHTTPRequestHandler):
             run = store.get_run(match.group(1))
             if not run:
                 return self._send(*_html(ui.layout("未找到", ui.empty("AI 记录不存在", "返回 AI 记录列表。")), 404))
-            return self._send(*_html(ui.run_detail(run)))
+            record = store.get(run["record_id"])
+            pack = (record or {}).get("result", {}).get("model_review") or {}
+            entries = pack.get("entries") if isinstance(pack.get("entries"), dict) else {}
+            adopted = (entries.get(run["capability"]) or {}).get("run_id") == run["id"]
+            return self._send(*_html(ui.run_detail(run, record, adopted)))
         match = re.fullmatch(r"/app/ai/pending/" + ID, path)
         if match:
             pair = self._pending_record(match.group(1))
@@ -173,11 +204,11 @@ class Handler(BaseHTTPRequestHandler):
             match = re.fullmatch(r"/app/memories/" + ID + r"/resolve", path)
             if match:
                 item = use_case.resolve(match.group(1), form)
-                return self._send(303, "text/plain; charset=utf-8", "", {"Location": f"/app/memories/{item['id']}?msg=冲突处理已保存"})
+                return self._send(303, "text/plain; charset=utf-8", "", {"Location": _location(f"/app/memories/{item['id']}?msg=冲突处理已保存")})
             match = re.fullmatch(r"/app/memories/" + ID + r"/memo", path)
             if match:
                 item = use_case.save_memo(match.group(1), form)
-                return self._send(303, "text/plain; charset=utf-8", "", {"Location": f"/app/memories/{item['id']}?msg=备注已保存"})
+                return self._send(303, "text/plain; charset=utf-8", "", {"Location": _location(f"/app/memories/{item['id']}?msg=备注已保存")})
             match = re.fullmatch(r"/app/memories/" + ID + r"/ai/(judge|explain|generate|observe)", path)
             if match:
                 item = self._record(match.group(1))
@@ -187,6 +218,12 @@ class Handler(BaseHTTPRequestHandler):
                 if outcome["kind"] == "run":
                     return self._send(303, "text/plain; charset=utf-8", "", {"Location": f"/app/ai/runs/{outcome['run']['id']}"})
                 return self._send(303, "text/plain; charset=utf-8", "", {"Location": f"/app/ai/pending/{outcome['pending']['id']}"})
+            match = re.fullmatch(r"/app/ai/runs/" + ID + r"/adopt", path)
+            if match:
+                record_id = form.get("record_id", "")
+                version = int(form.get("record_version", "0"))
+                item = store.adopt_model_run(record_id, match.group(1), expected_version=version)
+                return self._send(303, "text/plain; charset=utf-8", "", {"Location": _location(f"/app/memories/{item['id']}?msg=模型复核已采纳")})
             match = re.fullmatch(r"/app/ai/pending/" + ID + r"/confirm", path)
             if match:
                 record_id = form.get("record_id", "")
@@ -205,11 +242,20 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/app/settings/ai":
                 store.save_settings(form, api_key=form.get("api_key", ""), clear_key=bool(form.get("clear_key")))
                 return self._send(303, "text/plain; charset=utf-8", "", {"Location": "/app/settings/ai?saved=1"})
-        except ValueError as exc:
+        except (ValueError, ai.AIError) as exc:
             if path == "/app/memories/create":
                 return self._send(*_html(ui.new_page(form, str(exc)), 400))
             if path == "/app/settings/ai":
                 return self._send(*_html(ui.settings_page(store.get_settings(), error=str(exc)), 400))
+            if path.startswith("/app/ai/runs/"):
+                run_id = path.split("/")[4]
+                run = store.get_run(run_id)
+                if run:
+                    record = store.get(run["record_id"])
+                    pack = (record or {}).get("result", {}).get("model_review") or {}
+                    entries = pack.get("entries") if isinstance(pack.get("entries"), dict) else {}
+                    adopted = (entries.get(run["capability"]) or {}).get("run_id") == run["id"]
+                    return self._send(*_html(ui.run_detail(run, record, adopted, str(exc)), 400))
             if path.startswith("/app/ai/pending/"):
                 pair = self._pending_record(path.split("/")[4])
                 if pair:

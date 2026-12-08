@@ -30,6 +30,23 @@ class MemoryGroveStoreTest(unittest.TestCase):
             payload = {"subject": f"{prefix}{index}", "fact": f"事实{index}", "source": "填充来源"}
             self.store.save(domain.KIND, payload, domain.create(payload))
 
+    def attach_review(self, item):
+        version = int(item["version"])
+        result = {
+            **item["result"],
+            "review_state": "model_reviewed",
+            "model_review": {
+                "bound_version": version + 1,
+                "context_digest": domain.context_digest(self.store.context_records()),
+                "updated_at": "2026-12-09T00:00:00+00:00",
+                "entries": {
+                    "judge": {"run_id": "judge-run", "model": "synthetic", "created_at": "t", "output": {"verdict": "needs_tuning", "risk": "medium", "findings": [], "next_action": "处理冲突"}},
+                    "generate": {"run_id": "generate-run", "model": "synthetic", "created_at": "t", "output": {"title": "方案", "body": "正文", "suggestions": [{"qid": item["id"], "suggestion": "核对来源"}]}},
+                },
+            },
+        }
+        return self.store.update_result(item["id"], result, expected_version=version)
+
     def test_atomic_create_supersedes_target_and_keeps_other_conflicts(self):
         a = self.create(fact="偏好电话")
         b = self.create(fact="偏好邮件")
@@ -48,10 +65,12 @@ class MemoryGroveStoreTest(unittest.TestCase):
         b = self.create(fact="二")
         c = self.create(fact="三")
         self.assertEqual(set(c["result"]["conflict_ids"]), {a["id"], b["id"]})
+        c = self.attach_review(c)
         updated = self.store.resolve_memory(c["id"], {"choice": "keep_new", "target_id": a["id"]}, expected_version=c["version"])
         self.assertEqual(updated["result"]["status"], "conflict")
         self.assertEqual(updated["result"]["conflict_ids"], [b["id"]])
         self.assertEqual(self.store.get(a["id"])["result"]["status"], "superseded")
+        updated = self.attach_review(updated)
         final = self.store.resolve_memory(c["id"], {"choice": "keep_new", "target_id": b["id"]}, expected_version=updated["version"])
         self.assertEqual(final["result"]["status"], "active")
         self.assertEqual(final["result"]["conflict_ids"], [])
@@ -59,14 +78,24 @@ class MemoryGroveStoreTest(unittest.TestCase):
     def test_keep_old_and_retract_are_atomic(self):
         old = self.create(fact="旧")
         new = self.create(fact="新")
+        new = self.attach_review(new)
         kept = self.store.resolve_memory(new["id"], {"choice": "keep_old"}, expected_version=new["version"])
         self.assertEqual(kept["result"]["status"], "superseded")
         self.assertEqual(self.store.get(old["id"])["result"]["status"], "active")
         third = self.create(subject="客户D", fact="第三")
         fourth = self.create(subject="客户D", fact="第四")
+        fourth = self.attach_review(fourth)
         retracted = self.store.resolve_memory(fourth["id"], {"choice": "retract"}, expected_version=fourth["version"])
         self.assertEqual(retracted["result"]["status"], "superseded")
         self.assertEqual(self.store.get(third["id"])["result"]["status"], "active")
+
+    def test_resolve_requires_current_adopted_model_review(self):
+        old = self.create(fact="旧")
+        new = self.create(fact="新")
+        with self.assertRaisesRegex(ValueError, "判断与生成"):
+            self.store.resolve_memory(new["id"], {"choice": "keep_new", "target_id": old["id"]}, expected_version=new["version"])
+        self.assertEqual(self.store.get(new["id"])["result"]["status"], "conflict")
+        self.assertEqual(self.store.get(old["id"])["result"]["status"], "conflict")
 
     def test_atomic_create_rolls_back_when_target_update_fails(self):
         old = self.create(fact="旧")
@@ -124,6 +153,7 @@ class MemoryGroveStoreTest(unittest.TestCase):
     def test_concurrent_resolve_has_one_winner_without_partial_state(self):
         old = self.create(fact="旧")
         new = self.create(fact="新")
+        new = self.attach_review(new)
         barrier = threading.Barrier(2)
         outcomes = []
 
@@ -153,6 +183,7 @@ class MemoryGroveStoreTest(unittest.TestCase):
     def test_resolve_rejects_stale_version_without_partial_change(self):
         old = self.create(fact="旧")
         new = self.create(fact="新")
+        new = self.attach_review(new)
         stale_version = int(new["version"])
         self.store.update_result(new["id"], {**new["result"], "memo": "changed"}, expected_version=stale_version)
         with self.assertRaisesRegex(ValueError, "发生变化"):

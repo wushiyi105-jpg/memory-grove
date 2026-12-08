@@ -136,24 +136,31 @@ def parse_output(capability: str, text: str) -> dict[str, Any]:
             "next_action": str(value.get("next_action", ""))[:800],
         }
     if capability == "explain":
+        title = str(value.get("title", ""))[:200]
+        body = str(value.get("body", ""))[:4000]
+        if not title.strip() or not body.strip():
+            raise AIError("explain 输出缺少标题或正文")
         return {
-            "title": str(value.get("title", ""))[:200],
-            "body": str(value.get("body", ""))[:4000],
+            "title": title,
+            "body": body,
             "citations": [str(item)[:40] for item in (value.get("citations") or [])][:20],
             "uncertainties": [str(item)[:500] for item in (value.get("uncertainties") or [])][:10],
         }
     if capability == "generate":
         suggestions = value.get("suggestions")
-        if not isinstance(suggestions, list):
-            raise AIError("generate.suggestions 必须是数组")
+        if not isinstance(suggestions, list) or not suggestions:
+            raise AIError("generate.suggestions 不能为空")
+        clean = [
+            {"qid": str(item.get("qid", ""))[:40], "suggestion": str(item.get("suggestion", ""))[:500]}
+            for item in suggestions[:50]
+            if isinstance(item, dict)
+        ]
+        if not clean or not str(value.get("title", "")).strip() or not str(value.get("body", "")).strip():
+            raise AIError("generate 输出缺少标题、正文或实质建议")
         return {
             "title": str(value.get("title", ""))[:200],
             "body": str(value.get("body", ""))[:8000],
-            "suggestions": [
-                {"qid": str(item.get("qid", ""))[:40], "suggestion": str(item.get("suggestion", ""))[:500]}
-                for item in suggestions[:50]
-                if isinstance(item, dict)
-            ],
+            "suggestions": clean,
             "editable": True,
         }
     if capability == "observe":
@@ -181,19 +188,7 @@ def preview(
     records = store.context_records()
     ctx = store.config_context()
     if ctx["settings"]["mode"] == "local":
-        if capability == "observe":
-            output = domain.local_observe(records, str(item["result"].get("subject", "")))
-        else:
-            output = domain.local_output(capability, item, records)
-        run = store.save_run(
-            item["id"],
-            capability,
-            {"user_input": payload, "record": domain.snapshot(item["result"])},
-            output,
-            provider="local",
-            model="local",
-        )
-        return {"kind": "run", "run": run}
+        raise AIError("模型未配置：请先在模型设置中填写 BYOK 端点、模型名和 Key")
     messages = _messages(capability, item, payload, records)
     request = _request(messages, ctx)
     pending = store.create_pending(
@@ -261,6 +256,9 @@ def confirm(
             "request": request,
             "step": int(claimed["step"]),
             "tool_history": claimed["tool_history"],
+            "record_version": int(claimed["record_version"]),
+            "context_digest": claimed["context_digest"],
+            "config_digest": claimed["config_digest"],
         }
         if claimed["capability"] != "observe":
             run = store.finish_pending(

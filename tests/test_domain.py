@@ -129,25 +129,33 @@ class MemoryGroveDomainTest(unittest.TestCase):
         self.assertEqual(result["status"], "active")
         self.assertEqual(result["conflict_ids"], [])
 
-    def test_local_judge_generate_and_explain(self):
-        records = [record(rid="a1234567890", subject="a"), record(rid="b1234567890", subject="a", fact="2", status="conflict")]
-        judge = domain.local_output("judge", records[0], records)
-        self.assertEqual(judge["verdict"], "needs_tuning")
-        self.assertEqual(judge["risk"], "medium")
-        self.assertTrue(judge["findings"])
-        explain = domain.local_output("explain", records[0], records)
-        self.assertIn("冲突", explain["body"])
-        self.assertIn("b1234567890", explain["citations"])
-        generate = domain.local_output("generate", records[0], records)
-        self.assertTrue(generate["editable"])
-        self.assertTrue(generate["suggestions"])
+    def test_substantive_model_output_rejects_empty_and_invalid_evidence(self):
+        self.assertTrue(domain.substantive_model_output("judge", {"verdict": "usable", "risk": "low", "findings": [], "next_action": "继续"}))
+        self.assertFalse(domain.substantive_model_output("judge", {"verdict": "usable", "risk": "low", "findings": [], "next_action": ""}))
+        self.assertFalse(domain.substantive_model_output("explain", {"title": "", "body": "有正文"}))
+        self.assertFalse(domain.substantive_model_output("generate", {"title": "方案", "body": "正文", "suggestions": []}, valid_ids=["a1234567890"]))
+        self.assertFalse(domain.substantive_model_output("generate", {"title": "方案", "body": "正文", "suggestions": [{"qid": "missing", "suggestion": "改"}]}, valid_ids=["a1234567890"]))
+        self.assertFalse(domain.substantive_model_output("observe", {"summary": "", "steps": []}))
 
-    def test_local_observe_has_real_tool_steps(self):
-        records = [record(rid="a1234567890", subject="a"), record(rid="b1234567890", subject="a", fact="2", status="conflict")]
-        output = domain.local_observe(records)
-        self.assertEqual(output["branch"], "conflicts")
-        self.assertEqual([step["tool"] for step in output["steps"]], ["list_conflicts", "fact_detail", "source_policy", "finish"])
-        self.assertEqual(output["steps"][1]["args"]["id"], "b1234567890")
+    def test_adopted_model_review_binds_version_and_required_capabilities(self):
+        result = record(rid="a1234567890", subject="a", fact="1", status="conflict")
+        result["model_review"] = {
+            "bound_version": 1,
+            "context_digest": "ctx",
+            "entries": {
+                "judge": {"run_id": "j", "model": "m", "created_at": "t", "output": {"verdict": "usable", "risk": "low", "next_action": "继续"}},
+                "generate": {"run_id": "g", "model": "m", "created_at": "t", "output": {"title": "t", "body": "b", "suggestions": [{"qid": "a1234567890", "suggestion": "s"}]}},
+            },
+        }
+        result["review_state"] = "model_reviewed"
+        domain.assert_model_review_current(result, record_version=1, context_digest="ctx")
+        with self.assertRaisesRegex(ValueError, "旧版本"):
+            domain.assert_model_review_current(result, record_version=2, context_digest="ctx")
+        with self.assertRaisesRegex(ValueError, "记忆集已变化"):
+            domain.assert_model_review_current(result, record_version=1, context_digest="other")
+        result["model_review"]["entries"].pop("generate")
+        with self.assertRaisesRegex(ValueError, "判断与生成"):
+            domain.assert_model_review_current(result, record_version=1, context_digest="ctx")
 
     def test_tool_errors_and_snapshot_digest(self):
         records = [record()]

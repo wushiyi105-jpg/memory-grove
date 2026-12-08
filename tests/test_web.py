@@ -185,10 +185,23 @@ class MemoryGroveWebTest(unittest.TestCase):
         self.assertIn("模型复核已采纳", unquote(headers["Location"]))
         updated = self.store.get(rid)
         self.assertEqual(updated["result"]["model_review"]["entries"]["judge"]["run_id"], run["id"])
+        pending = ai.preview(self.store, updated, "generate")["pending"]
+        generated = ai.confirm(
+            self.store,
+            pending["id"],
+            updated,
+            gateway=FakeGateway(['{"title":"修订","body":"保留来源更可信的一条","suggestions":[{"qid":"' + rid + '","suggestion":"保留新事实"}]}']),
+        )["run"]
+        status, headers, body = self.request(
+            "POST",
+            f"/app/ai/runs/{generated['id']}/adopt",
+            {"record_id": rid, "record_version": str(updated["version"])},
+        )
+        self.assertEqual(status, 303, body)
         status, _, body = self.request("GET", f"/app/memories/{rid}/export")
         data = json.loads(body)
         self.assertTrue(data["boundary"]["model_reviewed"])
-        self.assertIn("judge", data["boundary"]["model_review_capabilities"])
+        self.assertEqual(sorted(data["boundary"]["model_review_capabilities"]), ["generate", "judge"])
 
     def test_export_json_contains_boundary_and_context(self):
         rid = self.create("客户E", "在导出里", "测试")

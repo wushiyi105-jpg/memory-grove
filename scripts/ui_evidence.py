@@ -376,35 +376,6 @@ def main() -> None:
             capture(page, base, "/app", "15-workbench-390.png", out, 390, manifest)
             capture(page, base, "/app/memories/new", "16-new-memory-390.png", out, 390, manifest)
 
-            page.set_viewport_size({"width": 1280, "height": 900})
-            page.goto(base + "/app/memories/new", wait_until="networkidle")
-            page.locator('input[name="subject"]').focus()
-            page.keyboard.type("键盘录入的客户C")
-            page.locator('input[name="fact"]').focus()
-            page.keyboard.type("需要每月对账")
-            page.locator('input[name="source"]').focus()
-            page.keyboard.type("2026-12-07 键盘测试")
-            page.locator('input[name="subject"]').focus()
-            keyboard_target = out / "17-keyboard-form-1280.png"
-            page.screenshot(path=str(keyboard_target), full_page=True)
-            keyboard_data = keyboard_target.read_bytes()
-            keyboard_width, keyboard_height = png_size(keyboard_data)
-            manifest.append(
-                {
-                    "file": keyboard_target.name,
-                    "path": "/app/memories/new",
-                    "viewport": "1280x900",
-                    "pixels": f"{keyboard_width}x{keyboard_height}",
-                    "bytes": len(keyboard_data),
-                    "sha256": hashlib.sha256(keyboard_data).hexdigest(),
-                    "keyboard_focus": True,
-                }
-            )
-            page.locator('button[type="submit"]').focus()
-            page.keyboard.press("Enter")
-            page.wait_for_url(re.compile(r"/app/memories/[a-f0-9]{12}$"), timeout=15000)
-            keyboard_run = page.url.rsplit("/", 1)[-1]
-            capture(page, base, f"/app/memories/{keyboard_run}", "18-keyboard-created-1280.png", out, 1280, manifest)
             capture(page, base, f"/app/memories/{conflict_b}/export", "19-export-390.png", out, 390, manifest, check_overflow=False)
 
             status, data = get(port, f"/app/memories/{conflict_b}/export")
@@ -443,6 +414,36 @@ def main() -> None:
                 raise AssertionError(f"stale review did not block the second resolve: {status} {body[:200]}")
             stale_resolve_status = status
             capture(page, base, f"/app/memories/{conflict_b}", "21-resolved-once-1280.png", out, 1280, manifest)
+
+            page.set_viewport_size({"width": 1280, "height": 900})
+            page.goto(base + "/app/memories/new", wait_until="networkidle")
+            page.locator('input[name="subject"]').focus()
+            page.keyboard.type("键盘录入的客户C")
+            page.locator('input[name="fact"]').focus()
+            page.keyboard.type("需要每月对账")
+            page.locator('input[name="source"]').focus()
+            page.keyboard.type("2026-12-07 键盘测试")
+            page.locator('input[name="subject"]').focus()
+            keyboard_target = out / "17-keyboard-form-1280.png"
+            page.screenshot(path=str(keyboard_target), full_page=True)
+            keyboard_data = keyboard_target.read_bytes()
+            keyboard_width, keyboard_height = png_size(keyboard_data)
+            manifest.append(
+                {
+                    "file": keyboard_target.name,
+                    "path": "/app/memories/new",
+                    "viewport": "1280x900",
+                    "pixels": f"{keyboard_width}x{keyboard_height}",
+                    "bytes": len(keyboard_data),
+                    "sha256": hashlib.sha256(keyboard_data).hexdigest(),
+                    "keyboard_focus": True,
+                }
+            )
+            page.locator('button[type="submit"]').focus()
+            page.keyboard.press("Enter")
+            page.wait_for_url(re.compile(r"/app/memories/[a-f0-9]{12}$"), timeout=15000)
+            keyboard_run = page.url.rsplit("/", 1)[-1]
+            capture(page, base, f"/app/memories/{keyboard_run}", "18-keyboard-created-1280.png", out, 1280, manifest)
             browser.close()
         report = {
             "product": "Memory Grove",
